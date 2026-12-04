@@ -3968,7 +3968,7 @@ async def test_cron_team_followup_retains_bounded_round_ownership(monkeypatch, r
         user_id="owner",
     )
     if request_kind == "design":
-        from jiuwenswarm.extensions.video_duplex.backend.tasks import design_execution
+        from jiuwenswarm.server.runtime.video_task import design_execution
 
         @contextlib.asynccontextmanager
         async def task_binding(*_):
@@ -5796,6 +5796,13 @@ async def test_consume_stream_with_query_broadcasts_leader_and_teammate_outputs(
             },
             role=TeamRole.LEADER,
         )
+        if not npc_team:
+            for kind, content in (
+                ("llm_output", "flowchart TD"),
+                ("llm_call_start", ""),
+                ("llm_output", "leader answer"),
+            ):
+                yield SimpleNamespace(type=kind, payload={"content": content}, role=TeamRole.LEADER)
         yield SimpleNamespace(
             type="answer",
             payload={"output": {"output": "leader answer"}, "result_type": "answer"},
@@ -5907,6 +5914,7 @@ async def test_consume_stream_with_query_broadcasts_leader_and_teammate_outputs(
     assert [event["event_type"] for event in broadcasted] == [
         "chat.processing_status",
         "team.runtime_ready",
+        *([] if npc_team else ["chat.delta", "chat.llm_call_start", "chat.delta"]),
         *(["chat.final"] * (2 if npc_team else 3)),
         "chat.processing_status",
     ]
@@ -5919,6 +5927,34 @@ async def test_consume_stream_with_query_broadcasts_leader_and_teammate_outputs(
             ("analyst", "Analyst", "teammate answer"),
         ]
         assert broadcasted[-1]["npc_missing_members"] == []
+    else:
+        from agent_gateway.channel_manager.web.web_connect import WebChannel
+        from e2a.gateway_normalize import e2a_response_from_agent_chunk, e2a_response_to_agent_chunk
+
+        from jiuwenswarm.common.schema.agent import AgentResponseChunk
+        from jiuwenswarm.common.schema.message import Message
+
+        diagram, boundary, summary, final = broadcasted[2:6]
+        assert diagram["team_output_segment_id"] == boundary["team_output_segment_id"]
+        assert summary["team_output_segment_id"] == final["team_output_segment_id"]
+        assert diagram["team_output_segment_id"] != summary["team_output_segment_id"]
+        build_web_payload = getattr(WebChannel, "_build_event_payload")
+        web_payloads = []
+        for sequence, event in enumerate((diagram, boundary, summary, final), start=1):
+            chunk = AgentResponseChunk(request_id="turn-1", channel_id="web", payload=event, is_complete=False)
+            wire = e2a_response_from_agent_chunk(chunk, response_id=chunk.request_id, sequence=sequence)
+            restored = e2a_response_to_agent_chunk(wire)
+            message = Message(
+                id=restored.request_id, type="event", channel_id="web", session_id="sess-leader-only",
+                params={}, timestamp=1, ok=True, payload=restored.payload,
+            )
+            web_payloads.append(build_web_payload(message, event["event_type"]))
+
+        first_id = f'team-leader-segment-{diagram["team_output_segment_id"]}'
+        second_id = f'team-leader-segment-{summary["team_output_segment_id"]}'
+        assert [payload.get("segment_id", payload.get("output_phase_id")) for payload in web_payloads] == [
+            first_id, first_id, second_id, second_id,
+        ]
     # Round-start processing_status
     assert broadcasted[0]["is_processing"] is True
     assert broadcasted[0]["is_complete"] is False
@@ -6495,10 +6531,34 @@ async def test_finalize_org_bound_team_after_idle_skips_non_org(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_consume_stream_with_query_reports_team_idle_as_round_end(monkeypatch):
+@pytest.mark.parametrize("silent_close", [False, True])
+@pytest.mark.parametrize("snapshot_failure", [None, "json", "lifecycle"])
+async def test_consume_stream_with_query_reports_team_idle_as_round_end(
+    monkeypatch, silent_close, snapshot_failure,
+):
     """A team.idle marker ends the round for clients, just like team.completed."""
     broadcasted: list[dict] = []
     finalize_calls: list[tuple[str, str]] = []
+    from jiuwenswarm.server.runtime import team_recovery
+
+    observed = []
+    released = []
+
+    def snapshot(sid):
+        if snapshot_failure == "json":
+            raise json.JSONDecodeError("invalid lifecycle data", "", 0)
+        if snapshot_failure == "lifecycle":
+            from jiuwenswarm.server.runtime.session.lifecycle import LifecycleError
+
+            raise LifecycleError("OPERATION_IN_PROGRESS", "session is being deleted")
+        return {"state": "running"}
+
+    def observe(sid, token, event):
+        observed.append(event["event_type"])
+        return False
+
+    monkeypatch.setattr(team_recovery, "observe", observe)
+    monkeypatch.setattr(team_recovery, "snapshot", snapshot)
 
     async def _fake_finalize(*, session_id: str, team_name: str) -> None:
         finalize_calls.append((session_id, team_name))
@@ -6509,6 +6569,8 @@ async def test_consume_stream_with_query_reports_team_idle_as_round_end(monkeypa
             payload={"output": {"output": "leader answer"}, "result_type": "answer"},
             role=TeamRole.LEADER,
         )
+        if silent_close:
+            return
         yield SimpleNamespace(
             type="message",
             payload={
@@ -6533,7 +6595,7 @@ async def test_consume_stream_with_query_reports_team_idle_as_round_end(monkeypa
 
         @staticmethod
         def pop_stream_task(session_id: str, *, generation: int | None = None) -> None:
-            pass
+            released.append(session_id)
 
         @staticmethod
         def get_monitor(session_id: str):
@@ -6564,12 +6626,22 @@ async def test_consume_stream_with_query_reports_team_idle_as_round_end(monkeypa
     monkeypatch.setattr(team_helpers, "update_session_metadata", lambda **kwargs: None)
     monkeypatch.setattr(team_helpers, "_finalize_org_bound_team_after_idle", _fake_finalize)
 
-    await _TeamHelpersTestApi.consume_stream_with_query(
+    await team_helpers._consume_stream_with_query(
         "web",
         "sess-team-idle",
         SimpleNamespace(team_name="demo-team"),
         "hello",
+        round_id=1,
+        recovery_token="test-generation",
     )
+
+    assert released == ["sess-team-idle"]
+    if snapshot_failure is None or not silent_close:
+        assert "team.idle" in observed
+    if silent_close:
+        assert broadcasted[-1]["is_complete"] is True
+        assert broadcasted[-1]["is_processing"] is False
+        return
 
     # The marker never reaches clients on its own — it is translated into the
     # same round-end signal team.completed produces.

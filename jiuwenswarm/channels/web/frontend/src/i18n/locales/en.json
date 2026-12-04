@@ -8,6 +8,7 @@
     "unknownVersion": "unknown"
   },
   "userLogin": {
+    "expired": "Your login authorization has expired. Please sign in again.",
     "language": "Interface language",
     "title": "JiuwenSwarm Sign In",
     "username": "Username",
@@ -810,6 +811,7 @@
   "settingsPanel": {
     "memory": {
       "reconnect": "Reconnect",
+      "copyFailed": "Unable to copy automatically. Select the text and copy it manually.",
       "errors": {
         "not_enabled": "Enable the Memory management page in Settings.",
         "disconnected": "Swarm is disconnected. Reconnect and retry.",
@@ -3110,11 +3112,11 @@
       "botId": "bot_id",
       "groupId": "group_id",
       "userId": "user_id",
-      "jiuwenclawId": "jiuwenclaw_id",
+      "clusterId": "cluster_id",
       "apply": "Apply",
       "switching": "Switching...",
       "logout": "Log out",
-      "customRequired": "bot_id, group_id, user_id and jiuwenclaw_id are required",
+      "customRequired": "bot_id, group_id, user_id and cluster_id are required",
       "noMatch": "No matches",
       "pleaseSelect": "Select"
     }
@@ -5034,6 +5036,7 @@
       "agentAccessDenied": "You are outside the authorized scope. The action was denied.",
       "duplicateName": "An Expert with this name already exists. Choose a different name and try again.",
       "deleteSuccess": "Expert \"{{name}}\" was deleted.",
+      "createSuccess": "Expert \"{{name}}\" was created.",
       "agentUnavailable": "This Expert is no longer available. Refresh the list and try again.",
       "agentDefinitionUnavailable": "This Expert definition is incomplete and cannot be used right now.",
       "skillUnavailable": "A selected skill is no longer available. Refresh the skill list and try again.",
@@ -6305,6 +6308,12 @@
         "remoteMcp": "Remote Connector",
         "skillOnly": "Skills only",
         "hub": "OpenJiuwen Agentic Hub"
+      },
+      "defaultSwitch": {
+        "label": "Use by default",
+        "hint": "When checked, new sessions will use this connector by default",
+        "unavailableHint": "Marked as default, but currently disconnected — new sessions will skip it",
+        "disabledDisconnected": "Connect first to set as default"
       },
       "cliSpecPresentHint": "Supports CLI-driven setup",
       "config": {

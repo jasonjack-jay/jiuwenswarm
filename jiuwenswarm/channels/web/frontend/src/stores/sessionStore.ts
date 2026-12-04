@@ -728,6 +728,11 @@ export interface SessionRuntime {
   enabledPlugins: string[];
   draftDisabledPlugins: string[];
   enabledMcps: string[];
+  /**
+   * 已经做过默认打开决定的预置连接器。在这份名单里的保持用户留下的开关；
+   * 不在名单里的新预置连接器仍默认打开。
+   */
+  appliedPresetMcps: string[];
   /** 是否已从后端快照恢复，或已由用户在本地明确修改。 */
   extensionsHydrated: boolean;
   /** 本会话是否启用 swarmflow（会话级，随 chat.send 下发） */
@@ -755,7 +760,7 @@ export interface SessionRuntime {
   teamBootstrapMode?: TeamBootstrapMode;
   /** SwarmFlow 工作流运行列表（树视图渲染） */
   workflowRuns: WorkflowRun[];
-  /** Cosmetic task estimates, scoped to this conversation and never persisted. */
+  /** Cosmetic task estimates, scoped to this conversation; sessionStorage mirrors them for a tab refresh. */
   taskProgressEstimates: Record<string, number>;
 }
 
@@ -818,6 +823,7 @@ function createEmptyRuntime(
     enabledPlugins: [],
     draftDisabledPlugins: [],
     enabledMcps: [],
+    appliedPresetMcps: [],
     extensionsHydrated: false,
     enableSwarmflow: false,
     swarmflowBudget: null,
@@ -923,16 +929,27 @@ interface SessionState {
   /** 本会话启用插件：清空 */
   clearEnabledPlugins: (sessionId: string) => void;
   setDraftPluginEnabled: (pluginId: string, enabled: boolean) => void;
-  /** 本会话启用MCP：追加（去重） */
-  addEnabledMcp: (sessionId: string, mcpName: string) => void;
+  /** 本会话启用MCP：追加（去重）。hydrate 为 false 时不把会话标成已确定装备。 */
+  addEnabledMcp: (sessionId: string, mcpName: string, options?: { hydrate?: boolean }) => void;
   /** 本会话启用MCP：移除指定项 */
   removeEnabledMcp: (sessionId: string, mcpName: string) => void;
   /** 本会话启用MCP：清空 */
   clearEnabledMcps: (sessionId: string) => void;
+  /**
+   * 全局默认装备预勾选：无快照的新会话首次打开扩展面板时，用全局
+   * 默认 MCP 集整体初始化 enabledMcps 并标记 hydrated——之后首条消息会带显式数组
+   * （语义与后端第三级回填等价，所见即所发）。只在未 hydrate 的会话上调用：已 hydrate
+   * 说明后端快照已恢复或用户已手动改过，整体替换会覆盖用户选择。
+   * 企业预置连接器会以 hydrate:false 先写入 enabledMcps；预填时保留这些已打开的预置。
+   * 没有预置时结果与只写默认集相同。
+   */
+  prefillDefaultMcps: (sessionId: string, mcpNames: string[]) => void;
+  /** 记下这个预置连接器已经做过默认打开决定，之后不再自动打开。 */
+  markPresetMcpApplied: (sessionId: string, mcpName: string) => void;
   /** 用后端的会话级装备快照恢复插件/MCP选择。 */
   restoreSessionEquipment: (
     sessionId: string,
-    equipment: { plugin_names?: string[]; mcp?: string[] },
+    equipment: { plugin_names?: string[]; mcp?: string[]; preset_mcp_applied?: string[] },
   ) => void;
   addTeamMember: (sessionId: string, member: TeamMember) => void;
   updateTeamMemberStatus: (sessionId: string, memberId: string, newStatus: string, timestamp?: number) => void;
@@ -1989,19 +2006,28 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
   },
 
-  addEnabledMcp: (sessionId, mcpName) => {
+  addEnabledMcp: (sessionId, mcpName, options) => {
     const normalized = mcpName.trim();
     if (!normalized) return;
+    const hydrate = options?.hydrate !== false;
     set((state) => {
       const runtime = state.runtimes[sessionId] ?? createEmptyRuntime(sessionId);
-      if (runtime.enabledMcps.includes(normalized)) return state;
+      if (runtime.enabledMcps.includes(normalized)) {
+        if (!hydrate || runtime.extensionsHydrated) return state;
+        return {
+          runtimes: {
+            ...state.runtimes,
+            [sessionId]: { ...runtime, extensionsHydrated: true },
+          },
+        };
+      }
       return {
         runtimes: {
           ...state.runtimes,
           [sessionId]: {
             ...runtime,
             enabledMcps: [...runtime.enabledMcps, normalized],
-            extensionsHydrated: true,
+            extensionsHydrated: hydrate ? true : runtime.extensionsHydrated,
           },
         },
       };
@@ -2028,6 +2054,34 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
   },
 
+  prefillDefaultMcps: (sessionId, mcpNames) => {
+    const names = Array.from(
+      new Set(mcpNames.map((n) => n.trim()).filter((n) => n.length > 0)),
+    );
+    set((state) => {
+      const runtime = state.runtimes[sessionId] ?? createEmptyRuntime(sessionId);
+      // 已 hydrate 的会话不动：后端快照恢复或用户手动修改都优先于全局默认。
+      if (runtime.extensionsHydrated) return state;
+      // 用户手动修改都会把 hydrate 置位，所以未 hydrate 时已有的名字只可能来自企业预置
+      // 连接器的默认打开（addEnabledMcp hydrate:false）。默认集仍是初始选择；已打开的
+      // 预置另保留。没有预置时与直接赋默认集相同。空默认集由调用方拦截——空默认集不预填
+      // （保持省略字段 → 后端回填在发送时活读取默认，晚于面板打开的新增默认仍能生效）。
+      const applied = new Set(runtime.appliedPresetMcps ?? []);
+      const presetKept = runtime.enabledMcps.filter((name) => applied.has(name));
+      const enabledMcps = Array.from(new Set([...names, ...presetKept]));
+      return {
+        runtimes: {
+          ...state.runtimes,
+          [sessionId]: {
+            ...runtime,
+            enabledMcps,
+            extensionsHydrated: true,
+          },
+        },
+      };
+    });
+  },
+
   clearEnabledMcps: (sessionId) => {
     set((state) => {
       const runtime = state.runtimes[sessionId];
@@ -2041,6 +2095,22 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
   },
 
+  markPresetMcpApplied: (sessionId, mcpName) => {
+    const normalized = mcpName.trim();
+    if (!normalized) return;
+    set((state) => {
+      const runtime = state.runtimes[sessionId] ?? createEmptyRuntime(sessionId);
+      const applied = runtime.appliedPresetMcps ?? [];
+      if (applied.includes(normalized)) return state;
+      return {
+        runtimes: {
+          ...state.runtimes,
+          [sessionId]: { ...runtime, appliedPresetMcps: [...applied, normalized] },
+        },
+      };
+    });
+  },
+
   restoreSessionEquipment: (sessionId, equipment) => {
     const normalize = (values: string[] | undefined) => Array.from(new Set(
       (Array.isArray(values) ? values : [])
@@ -2049,15 +2119,24 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     ));
     set((state) => {
       const runtime = state.runtimes[sessionId] ?? createEmptyRuntime(sessionId);
+      const next = {
+        ...runtime,
+        enabledPlugins: normalize(equipment.plugin_names),
+        enabledMcps: normalize(equipment.mcp),
+        extensionsHydrated: true,
+      };
+      if (Object.prototype.hasOwnProperty.call(equipment, 'preset_mcp_applied')) {
+        // 关闭预置只先记在内存里。后端还没这条决定时快照是 []，直接覆盖会让
+        // 随后的默认打开把刚关掉的预置重新打开。已决定的名字两边都保留。
+        next.appliedPresetMcps = normalize([
+          ...(runtime.appliedPresetMcps ?? []),
+          ...(Array.isArray(equipment.preset_mcp_applied) ? equipment.preset_mcp_applied : []),
+        ]);
+      }
       return {
         runtimes: {
           ...state.runtimes,
-          [sessionId]: {
-            ...runtime,
-            enabledPlugins: normalize(equipment.plugin_names),
-            enabledMcps: normalize(equipment.mcp),
-            extensionsHydrated: true,
-          },
+          [sessionId]: next,
         },
       };
     });

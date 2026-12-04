@@ -344,7 +344,13 @@ function getComposerSuggestionItems(
     return [...commands, ...skills];
   }
   const query = suggestion.query.trim().toLowerCase();
-  return members
+  // @ 候选同时含成员与会话素材（素材可被 @ 引用，见 assetSuggestionItems 注释）；
+  // $ 候选只该是成员（角色路由），排除素材避免前一轮的 AI 产物出现在 $ 候选里。
+  const pool =
+    suggestion.kind === 'role'
+      ? members.filter((item) => item.itemKind !== 'asset')
+      : members;
+  return pool
     .filter((item) => {
       if (!query) return true;
       return `${item.label} ${item.id}`.toLowerCase().includes(query);
@@ -1263,17 +1269,17 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     void getTeamQuota()
       .then((quota) => {
         if (cancelled) return;
-        const userLimit = quota.teams.limit;
-        const userUsed = quota.teams.used;
-        if (userLimit > 0 && userUsed >= userLimit) {
-          setTeamQuotaHint(t('teams.createUserFull', { limit: userLimit }));
-          setTeamCreateBlocked(true);
-          return;
-        }
         const orgLimit = quota.org?.limit ?? 0;
         const orgUsed = quota.org?.used ?? 0;
         if (orgLimit > 0 && orgUsed >= orgLimit) {
           setTeamQuotaHint(t('teams.createOrgFull', { limit: orgLimit }));
+          setTeamCreateBlocked(true);
+          return;
+        }
+        const userLimit = quota.teams.limit;
+        const userUsed = quota.teams.used;
+        if (userLimit > 0 && userUsed >= userLimit) {
+          setTeamQuotaHint(t('teams.createUserFull', { limit: userLimit }));
           setTeamCreateBlocked(true);
           return;
         }

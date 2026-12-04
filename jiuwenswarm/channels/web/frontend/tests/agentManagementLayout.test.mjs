@@ -71,6 +71,7 @@ const agentEditorSource = readFileSync(
   new URL('../src/components/AgentManagementPanel/AgentEditor.tsx', import.meta.url),
   'utf8',
 );
+
 const pageCardSource = readFileSync(new URL('../src/components/ui/PageCard/PageCard.tsx', import.meta.url), 'utf8');
 const pickerDrawerSource = readFileSync(
   new URL('../src/components/ui/PickerDrawer/PickerDrawer.tsx', import.meta.url),
@@ -730,6 +731,67 @@ test('delete expert success surfaces a top-right global toast (#7061)', () => {
     assert.match(messages.agentManagement.states.deleteSuccess, /\{\{name\}\}/);
   }
 });
+
+test('manual expert create success surfaces a top-right global toast (#7061)', () => {
+  // Success feedback uses the App-level toast stack anchored top-right,
+  // instead of the inline banner below the toolbar.
+  assert.match(
+    panelSource,
+    /const showActionSuccess = useCallback\(\(message: string\) => \{\s*toast\.open\(\{[\s\S]*variant: 'success',[\s\S]*position: 'right',[\s\S]*testId: 'agent-management-action-notice',/,
+  );
+  // The success surface uses the same light-green semantic background as the
+  // established resource-action toasts (skill install/uninstall, settings).
+  assert.match(
+    panelSource,
+    /style: \{ backgroundColor: 'var\(--color-feedback-success-toast\)' \},/,
+  );
+  // Manual create announces success with the user-facing display name; the
+  // edit path must not replay the create toast. The install outcome is captured
+  // and the toast is gated on a non-failed/non-uncertain install, so a failed
+  // or uncertain install never shows the create-success toast alongside the
+  // error feedback. Anchors tightened to the setView('mine') trailing fragment
+  // instead of a greedy span across the whole try block.
+  assert.match(
+    panelSource,
+    /installOutcome = await handleInstall\(id\);/,
+  );
+  assert.match(
+    panelSource,
+    /setView\('mine'\);\s*(?:\/\/[^\n]*\n\s*)*if \(!isEdit && installOutcome !== 'failed' && installOutcome !== 'uncertain'\) \{\s*showActionSuccess\(t\('agentManagement\.states\.createSuccess', \{ name: draft\.name\.trim\(\) \}\)\);/,
+  );
+  for (const locale of ['zh', 'en']) {
+    const messages = locale === 'zh' ? zhLocale : enLocale;
+    assert.match(messages.agentManagement.states.createSuccess, /\{\{name\}\}/);
+  }
+});
+
+test('import success surfaces a top-right global toast instead of the inline banner (#7061)', () => {
+  // Success feedback uses the App-level toast stack anchored top-right,
+  // instead of the inline banner below the toolbar.
+  assert.match(
+    panelSource,
+    /const showActionSuccess = useCallback\(\(message: string\) => \{\s*toast\.open\(\{[\s\S]*variant: 'success',[\s\S]*position: 'right',[\s\S]*testId: 'agent-management-action-notice',/,
+  );
+  // The success surface uses the same light-green semantic background as the
+  // established resource-action toasts (skill install/uninstall, settings).
+  assert.match(
+    panelSource,
+    /style: \{ backgroundColor: 'var\(--color-feedback-success-toast\)' \},/,
+  );
+  // Import success (both single expert and expert team) uses the global toast
+  // rather than the inline actionNotice banner, reusing the existing
+  // uploadSuccess copy for both kinds.
+  assert.match(
+    panelSource,
+    /setGroupUploadDialogOpen\(false\);\s*\n\s*setView\('mine'\);\s*\n\s*showActionSuccess\(t\(kind === 'group' \? 'agentManagement\.group\.states\.uploadSuccess' : 'agentManagement\.states\.uploadSuccess', \{ id: result\.id \}\)\);/,
+  );
+  for (const locale of ['zh', 'en']) {
+    const messages = locale === 'zh' ? zhLocale : enLocale;
+    assert.ok(messages.agentManagement.states.uploadSuccess);
+    assert.ok(messages.agentManagement.group.states.uploadSuccess);
+  }
+});
+
 
 test('failed expert upload install rolls back the import and shows the error in the upload dialog', () => {
   assert.match(panelSource, /onError: \(message\) => \{ installErrorMessage = message; \}/);

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from jiuwenswarm.server.jiuwenmate.agent_manager import AgentManager
 from jiuwenswarm.server.jiuwenmate.budget_repository import BudgetAccountRef, BudgetRepository
+from jiuwenswarm.server.jiuwenmate.dingtalk_cli_runtime import DingTalkCliRuntimeService
 from jiuwenswarm.server.jiuwenmate.execution_driver import outcome_of
 from jiuwenswarm.server.jiuwenmate.execution_models import AccessSnapshot, ConversationRef
 from jiuwenswarm.server.jiuwenmate.execution_repository import ExecutionRepository
@@ -156,6 +157,8 @@ class Host:
         self.budgets = BudgetRepository(db)
         self.core = FakeCore()
         self.service = FakeService(self.core, WorkspaceStore(tmp_path / "workspaces"))
+        # Keep scheduler tests independent of host DingTalk bindings.
+        manager_kwargs.setdefault("dingtalk_cli_runtime", DingTalkCliRuntimeService())
         self.manager = AgentManager(
             self.service,
             self.sessions,
@@ -971,6 +974,7 @@ async def test_scheduler_stop_during_image_download_cleans_cache_and_never_enter
     import httpx
     from jiuwenswarm.server.jiuwenmate.media import feishu_inbound_media as media
 
+    stub_invocation_builder(monkeypatch)
     started, cleaned = asyncio.Event(), asyncio.Event()
     cache = tmp_path / 'private-media'
     refs = ('feishu:attachment:group-image:img_one',)
