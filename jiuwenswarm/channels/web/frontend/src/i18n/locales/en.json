@@ -809,6 +809,8 @@
     "qwenOnly": "Only Qwen full-duplex is currently supported. Configure Qwen Omni Realtime in Settings."
   },
   "settingsPanel": {
+    "realtimeModel": {
+      "imageNotConfigured": "Image understanding is disabled for this realtime model. Enable it in model settings.","provider": "Provider", "api_base": "WebSocket URL", "api_key": "API key", "model_name": "Model name", "voice": "Voice", "add": "Add realtime model", "select": "Select a realtime model"},
     "memory": {
       "reconnect": "Reconnect",
       "copyFailed": "Unable to copy automatically. Select the text and copy it manually.",
@@ -821,6 +823,7 @@
       }
     },
     "multimodal": {
+      "realtime": "Realtime audio and video",
       "tab": "Multimodal models",
       "tabHelp": "Manage models for image, audio and video understanding, and image and video generation. Adjust tool switches and model bindings in Settings → Agent → Tools.",
       "purpose": "Model purpose",
@@ -853,6 +856,8 @@
       "empty": "No multimodal models configured",
       "emptyDescription": "Add a model and select its capabilities. If any matching tools are off, you can choose to enable them or keep them off when you save.",
       "tools": {
+        "realtime": "Realtime conversation",
+        "realtime_vision": "Image understanding",
         "vision": "Image processing",
         "audio": "Audio processing",
         "video": "Video understanding",
@@ -1329,6 +1334,7 @@
       "rea": "Reverse engineering",
       "trajectoryUi": "Trajectory diagnosis",
       "kvCacheAffinity": "Compute affinity",
+      "teamMessageDelivery": "Team message interaction",
       "teamOrganization": "Swarm Organization",
       "teamScheduledDispatch": "Scheduled dispatch",
       "skillPack": "Skill Packs",
@@ -1383,6 +1389,8 @@
       "requiredFields": "Only the API key is required. Leave other fields blank to use the defaults shown in gray. Saved keys do not need to be entered again."
     },
     "fields": {
+      "realtime_model_id": {"title": "Realtime model", "description": "", "placeholder": "Select a realtime model"},
+      "realtime_reply_language": {"title": "Reply language", "description": "", "placeholder": ""},
       "vision_enabled": {
         "title": "Image processing",
         "description": "Use the selected model for this media type. Turning this off retains the model selection."
@@ -1661,6 +1669,10 @@
         "title": "Enable trajectory diagnosis",
         "description": "Show the Diagnosis and Attribution view in a session to find why a run failed and get optimization suggestions. Turning it on records trajectory data automatically; only data recorded after it is turned on can be diagnosed. When off, trajectory pages are hidden."
       },
+      "team_message_delivery_enabled": {
+        "title": "Enable team message delivery modes",
+        "description": "Enable private steer / follow_up / abort, Jev routing for broadcasts and group mentions, and pending-message context merging on steer. Off by default; when off, use the original interaction rules. Applies to new team sessions."
+      },
       "team_organization_ui_enabled": {
         "title": "Enable Swarm Organization UI",
         "description": "Show experimental multi-Team views and the organization task pool."
@@ -1702,7 +1714,7 @@
         "description": "Stop adding periodic Todo reminders to the context of Code agents in scheduled teams. Members can still use Todo tools."
       },
       "task_full_duplex_enabled": {
-        "title": "Enable Full-duplex in task chat",
+        "title": "Full-duplex realtime conversation",
         "description": "Full-duplex is only available in single-Agent mode; its entry is hidden in swarm/team mode. Show a Full-duplex action when the composer is empty. Start a continuous voice conversation; the switch below controls optional screen sharing."
       },
       "kv_cache_affinity_enabled": {
@@ -5037,6 +5049,7 @@
       "duplicateName": "An Expert with this name already exists. Choose a different name and try again.",
       "deleteSuccess": "Expert \"{{name}}\" was deleted.",
       "createSuccess": "Expert \"{{name}}\" was created.",
+      "installSuccess": "Expert \"{{name}}\" was installed.",
       "agentUnavailable": "This Expert is no longer available. Refresh the list and try again.",
       "agentDefinitionUnavailable": "This Expert definition is incomplete and cannot be used right now.",
       "skillUnavailable": "A selected skill is no longer available. Refresh the skill list and try again.",
@@ -5115,6 +5128,7 @@
       "tagScrollNext": "View domain tags to the right",
       "removeTag": "Remove domain tag {{name}}",
       "customTagPlaceholder": "Enter a custom domain tag",
+      "customTagTooLong": "These custom domain tags exceed {{max}} characters: {{tags}}. Legacy tags are preserved in display and data, but shorten or remove the over-long tags before saving your edits.",
       "addCustomTag": "Add",
       "removeCustomTag": "Remove custom domain tag {{name}}",
       "tagOptions": {
@@ -6526,6 +6540,9 @@
       "title": "Sign in with HUAWEI ID",
       "subtitle": "Sign in to use the models your account provides — no API key needed.",
       "accountTitle": "HUAWEI ID",
+      "openidLabel": "OpenID",
+      "openidCopy": "Copy",
+      "openidCopied": "Copied",
       "reasonModel": "This model requires signing in with a HUAWEI ID.",
       "reasonExpired": "Your session has expired. Please sign in again.",
       "login": "Sign in",
@@ -6932,6 +6949,11 @@
     "toggleLabel": "Pre-built Team",
     "toggleHint": "When on, the system builds a general-purpose team as the session starts; the leader creates members per task without a build_team step",
     "readonlyHint": "The team has started; the bootstrap mode can no longer be changed"
+  },
+  "teamHitt": {
+    "toggleLabel": "Human Members",
+    "toggleHint": "When on, the leader can bring human members into the team; when off, the team has AI members only",
+    "readonlyHint": "The team has started; the human members switch can no longer be changed"
   },
   "swarmflow": {
     "statusPlanned": "Planned",

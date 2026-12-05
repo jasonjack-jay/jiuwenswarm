@@ -809,6 +809,8 @@
     "qwenOnly": "当前仅支持 Qwen 全双工，请前往设置配置 Qwen Omni Realtime。"
   },
   "settingsPanel": {
+    "realtimeModel": {
+      "imageNotConfigured": "当前实时模型未启用图像理解，请在模型配置中勾选该能力。","provider": "服务商", "api_base": "WebSocket 地址", "api_key": "API 密钥", "model_name": "模型标识", "voice": "音色", "add": "添加实时模型", "select": "选择实时模型"},
     "memory": {
       "reconnect": "重新连接",
       "copyFailed": "无法自动复制，请选择正文后复制。",
@@ -821,6 +823,7 @@
       }
     },
     "multimodal": {
+      "realtime": "实时音视频",
       "tab": "多模态模型",
       "tabHelp": "统一管理图片、音频、视频理解及图像、视频生成模型。模型的使用开关和绑定关系可在「设置 → 智能体 → 工具」中调整。",
       "purpose": "模型用途",
@@ -853,6 +856,8 @@
       "empty": "尚未配置多模态模型",
       "emptyDescription": "添加模型并选择其支持的能力。若对应工具尚未开启，保存时可选择开启或保持关闭。",
       "tools": {
+        "realtime": "实时对话",
+        "realtime_vision": "图像理解",
         "vision": "图片处理",
         "audio": "音频处理",
         "video": "视频理解",
@@ -1329,6 +1334,7 @@
       "rea": "逆向工程",
       "trajectoryUi": "轨迹诊断",
       "kvCacheAffinity": "算力亲和",
+      "teamMessageDelivery": "团队消息交互",
       "teamOrganization": "Swarm Organization",
       "teamScheduledDispatch": "调度模式",
       "skillPack": "技能包",
@@ -1383,6 +1389,8 @@
       "requiredFields": "只需填写 API Key。其余字段留空时使用灰色显示的默认值。已保存的密钥无需重新输入。"
     },
     "fields": {
+      "realtime_model_id": {"title": "实时模型", "description": "", "placeholder": "选择实时模型"},
+      "realtime_reply_language": {"title": "回复语言", "description": "", "placeholder": ""},
       "vision_enabled": {
         "title": "图片处理",
         "description": "启用后使用所选模型处理对应媒体；关闭后保留模型选择。"
@@ -1661,6 +1669,10 @@
         "title": "启用轨迹诊断",
         "description": "在会话中显示「诊断与归因」视图，分析执行失败的原因并给出优化建议。开启后会自动记录轨迹数据；仅能诊断开启之后产生的记录。关闭后不再显示轨迹相关页面。"
       },
+      "team_message_delivery_enabled": {
+        "title": "启用团队消息投递模式",
+        "description": "统一启用私信 steer / follow_up / abort、广播与群聊的 Jev 路由，以及 steer 合并待处理消息上下文。默认关闭，关闭时使用原有交互规则。对新建团队会话生效。"
+      },
       "team_organization_ui_enabled": {
         "title": "启用 Swarm Organization 界面",
         "description": "显示实验性的多 Team 视图和组织任务池。"
@@ -1702,7 +1714,7 @@
         "description": "停止向调度模式下的 Code Agent 上下文注入周期性 Todo 提醒，成员仍可使用 Todo 工具。"
       },
       "task_full_duplex_enabled": {
-        "title": "启用任务对话全双工入口",
+        "title": "全双工实时对话",
         "description": "全双工仅在单 Agent 模式下生效，集群/团队模式下不显示入口。输入框为空时显示全双工按钮；启动后持续进行语音对话，屏幕共享由下方开关控制。"
       },
       "kv_cache_affinity_enabled": {
@@ -5034,6 +5046,7 @@
       "duplicateName": "专家名称已存在，请更换名称后重试。",
       "deleteSuccess": "专家「{{name}}」已删除。",
       "createSuccess": "专家「{{name}}」已创建。",
+      "installSuccess": "专家「{{name}}」已安装。",
       "agentUnavailable": "该专家已不存在，请刷新列表后重试。",
       "agentDefinitionUnavailable": "该专家定义不完整，暂时无法使用。",
       "skillUnavailable": "所选技能已不可用，请刷新技能列表后重试。",
@@ -5112,6 +5125,7 @@
       "tagScrollNext": "向右查看领域标签",
       "removeTag": "移除领域标签 {{name}}",
       "customTagPlaceholder": "输入自定义领域标签",
+      "customTagTooLong": "以下自定义领域标签超过 {{max}} 字符：{{tags}}。历史标签在展示与数据中保留，但再次编辑保存时请缩短或删除超长标签后重试。",
       "addCustomTag": "添加",
       "removeCustomTag": "移除自定义领域标签 {{name}}",
       "tagOptions": {
@@ -6523,6 +6537,9 @@
       "title": "登录华为账号",
       "subtitle": "登录后即可使用账号提供的模型，无需配置 API Key。",
       "accountTitle": "华为账号",
+      "openidLabel": "OpenID",
+      "openidCopy": "复制",
+      "openidCopied": "已复制",
       "reasonModel": "该模型需要登录华为账号后使用。",
       "reasonExpired": "登录已过期，请重新登录。",
       "login": "登录",
@@ -6929,6 +6946,11 @@
     "toggleLabel": "启动即建队",
     "toggleHint": "开启后会话一开始由系统建好一个通用团队，Leader 直接按任务创建成员，无需先调用 build_team",
     "readonlyHint": "团队已启动，建队方式不可修改"
+  },
+  "teamHitt": {
+    "toggleLabel": "人类成员",
+    "toggleHint": "开启后 Leader 可以把人类成员拉进团队协作；关闭后团队只有 AI 成员",
+    "readonlyHint": "团队已启动，人类成员开关不可修改"
   },
   "swarmflow": {
     "statusPlanned": "已规划",

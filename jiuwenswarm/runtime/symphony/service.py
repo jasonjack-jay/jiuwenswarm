@@ -20,6 +20,7 @@ from typing import Any, Callable, TypeAlias
 
 import openjiuwen.symphony as core_symphony  # type: ignore[import-untyped]
 
+from jiuwenswarm.common.legacy_graph_migration import is_legacy_skill_graph
 from jiuwenswarm.common.model_error_messages import user_facing_model_error
 from jiuwenswarm.enterprise.config.preferred_language import resolve_preferred_language
 from jiuwenswarm.server.runtime.skill import load_execution_disabled_skills
@@ -154,6 +155,21 @@ def _candidate_question(
             "recipe_version": candidate.version,
         },
     }
+
+
+def _trace_member_snapshot(
+    skills_root: Path,
+    session_id: str,
+    members: list[str],
+) -> tuple[dict[str, str], str]:
+    """Hash a trace's member skills and resolve its owner (blocking read-only I/O)."""
+
+    snapshot = member_snapshot(
+        skills_root,
+        members,
+        load_execution_disabled_skills(skills_dir=skills_root),
+    )
+    return snapshot, trusted_session_user(session_id)
 
 
 def _candidate_payload(candidate: CombinationCandidateType) -> dict[str, Any]:
@@ -388,12 +404,17 @@ class SwarmSymphonyService:
                 "error": str(exc),
             }
         else:
+            # Imported graphs preserve the last display until a Core build replaces them.
+            installed_skills = None
+            if not is_legacy_skill_graph(artifact):
+                installed_skills = await asyncio.to_thread(_scan_graph_skills, config, skills_root)
             payload = _web_graph_payload(
                 artifact,
                 graph_dir=graph_dir,
                 min_edge_confidence=config.orchestration.min_edge_confidence,
                 disabled_skill_names=load_execution_disabled_skills(skills_dir=skills_root),
                 skills_root=skills_root,
+                installed_skills=installed_skills,
             )
         payload.update(_build_log_payload(graph_dir))
         _prefer_build_failure_detail(payload)
@@ -746,8 +767,8 @@ class SwarmSymphonyService:
             return
         runtime = self._runtime_for(config)
         if isinstance(execution_graph.get("graph"), dict):
-            execution_graph = annotate_member_types(
-                execution_graph, require_graph_skill_root(config),
+            execution_graph = await asyncio.to_thread(
+                annotate_member_types, execution_graph, require_graph_skill_root(config),
             )
         await runtime.submit_evolution(
             planned_graph,
@@ -759,17 +780,19 @@ class SwarmSymphonyService:
         trace_id = str(execution_graph.get("trace_id") or "")
         evidence = flow.store.find_evidence(trace_id) if flow is not None and trace_id else None
         trace_recorded = False
+        trace_user = ""
         if evidence is not None and session_id:
             try:
-                skills_root = require_graph_skill_root(config)
-                snapshot = member_snapshot(
-                    skills_root,
+                # Hashing reads every member file; keep it off the event loop.
+                # The small ownership write stays on the loop so in-process
+                # writers remain serialized against the fail-fast file lock.
+                snapshot, trace_user = await asyncio.to_thread(
+                    _trace_member_snapshot,
+                    require_graph_skill_root(config),
+                    session_id,
                     list(evidence.graph.get("nodes", {})),
-                    load_execution_disabled_skills(skills_dir=skills_root),
                 )
-                CandidateScopeStore(flow.store.root).record_trace(
-                    trace_id, session_id, snapshot, trusted_session_user(session_id),
-                )
+                CandidateScopeStore(flow.store.root).record_trace(trace_id, session_id, snapshot, trace_user)
                 trace_recorded = True
             except (OSError, ValueError):
                 logger.info("SkillPack evidence has no eligible local member snapshot")
@@ -798,8 +821,9 @@ class SwarmSymphonyService:
                 # Automatic discovery and the conversation Tool share the same
                 # owner-scoped review and server-owned confirmation receipts.
                 async with self._skillpack_candidate_lock:
+                    # Offer under the owner the trace was recorded for, read once above.
                     identity = CandidateEvidenceScope.resolve(
-                        session_id, trusted_session_user(session_id), "current_user", None,
+                        session_id, trace_user, "current_user", None,
                         flow_root=flow.store.root,
                     )
                     prepared = await self._prepare_skillpack_candidates(session_id=session_id, automatic=True)
@@ -1573,6 +1597,41 @@ def _graph_needs_build(status: dict[str, Any]) -> bool:
     return False
 
 
+def _scan_graph_skills(config: SymphonyConfig, skills_root: Path) -> dict[str, Path] | None:
+    # Match the scanner options in Core's DirectoryInventory._scan_source.
+    scan = config.capability.scan
+    manifest = scan.manifest
+    limits = scan.limits
+    try:
+        result = core_symphony.SkillFolderScanner(
+            skills_root,
+            parser=core_symphony.SkillManifestParser(
+                max_manifest_bytes=manifest.max_manifest_bytes,
+                max_frontmatter_depth=manifest.max_frontmatter_depth,
+                max_frontmatter_items=manifest.max_frontmatter_items,
+            ),
+            max_depth=scan.max_depth,
+            max_asset_files=limits.max_asset_files,
+            max_asset_file_bytes=limits.max_asset_file_bytes,
+            max_total_asset_bytes=limits.max_total_asset_bytes,
+            max_scan_directories=limits.max_scan_directories,
+            max_directory_entries=limits.max_directory_entries,
+            max_entrypoints=limits.max_entrypoints,
+            max_scan_asset_files=limits.max_scan_asset_files,
+            max_scan_asset_bytes=limits.max_scan_asset_bytes,
+            excluded_paths=(Path(config.storage.artifact_root),),
+        ).scan()
+    except Exception as exc:  # noqa: BLE001 - a failed scan cannot establish absence.
+        code = getattr(exc, "code", None) or getattr(exc, "errno", None)
+        logger.warning("Failed to scan installed skills for the web graph: %s (code=%s)", type(exc).__name__, code)
+        return None
+    error = next((item for item in result.diagnostics if item.severity == "error"), None)
+    if error is not None:
+        logger.warning("Incomplete skill inventory for the web graph: %s", error.code)
+        return None
+    return {skill.capability_id: Path(skill.metadata["entrypoint"]) for skill in result.capabilities}
+
+
 def _web_graph_payload(
     artifact: dict[str, Any],
     *,
@@ -1580,6 +1639,7 @@ def _web_graph_payload(
     min_edge_confidence: float,
     disabled_skill_names: set[str] | list[str] | tuple[str, ...],
     skills_root: Path | None = None,
+    installed_skills: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Adapt the public capability graph for the existing Skill Graph panel."""
 
@@ -1624,7 +1684,13 @@ def _web_graph_payload(
             _normalize_capability_ref(capability_id) in disabled_refs
             or _normalize_capability_ref(capability.get("name")) in disabled_refs
         )
-        if capability_type != "expert" and (capability_id in skillpack_ids or is_disabled):
+        is_uninstalled = (
+            installed_skills is not None
+            and capability_type == "skill"
+            and capability_id not in installed_skills
+        )
+        is_hidden = is_uninstalled or is_disabled or capability_id in skillpack_ids
+        if capability_type != "expert" and is_hidden:
             excluded_ids.add(artifact_id)
             continue
         web_type = capability_type if capability_type in {"skill", "expert"} else "capability"
@@ -1669,6 +1735,12 @@ def _web_graph_payload(
 
     graph = {"nodes": nodes, "edges": edges}
 
+    # SkillPacks reference installed directory names, which can differ from graph IDs.
+    skill_ids_by_directory = {
+        entrypoint.parent.name: capability_id
+        for capability_id, entrypoint in (installed_skills or {}).items()
+        if len(entrypoint.parts) == 2
+    }
     skillpack_nodes = []
     skillpack_edges = []
     skillpack_member_nodes = []
@@ -1699,14 +1771,17 @@ def _web_graph_payload(
         for member_id in member_ids:
             if member_id in skillpack_ids:
                 continue
-            member_ref = web_skill_refs.get(member_id)
+            member_skill_id = member_id if installed_skills is None else skill_ids_by_directory.get(member_id)
+            if member_skill_id is None:
+                continue
+            member_ref = web_skill_refs.get(member_skill_id)
             if not member_ref:
-                member_ref = f"skill:{member_id}"
+                member_ref = f"skill:{member_skill_id}"
                 skillpack_member_nodes.append({
                     "id": member_ref,
                     "type": "skill",
                     "label": member_id,
-                    "properties": {"id": member_id, "name": member_id},
+                    "properties": {"id": member_skill_id, "name": member_id},
                 })
             skillpack_edges.append({
                 "source": skillpack_node_id,

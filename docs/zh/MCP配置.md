@@ -44,6 +44,8 @@ mcp:
       timeout_s: 60
 ```
 
+`servers` 字段使用 YAML 列表。省略或留空时按空列表处理。
+
 ---
 
 ## 字段说明
@@ -60,6 +62,7 @@ mcp:
 | `url` | string | sse/streamable-http 时必填 | 服务端地址 |
 | `headers` | map | 否 | 请求头（如 Authorization） |
 | `timeout_s` | int | 否 | 请求超时秒数 |
+| `server_tls_verify` | bool | 否 | 是否校验此 MCP 服务端的 HTTPS 证书，默认 `true`。显式设为 `false` 后，客户端无法验证对端身份。此设置适用于 SSE 和 Streamable HTTP 的探活、工具调用和重连。动态 token 端点仍由 `ssl_verify` 单独控制。 |
 
 ---
 

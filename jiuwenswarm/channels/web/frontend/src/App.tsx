@@ -320,8 +320,10 @@ import {
 } from './features/teamOrganization/processing';
 import {
   normalizeTeamBootstrapMode,
+  normalizeTeamEnableHitt,
   resolveNewSessionBootstrapMode,
   resolveNewSessionDispatchMode,
+  resolveNewSessionEnableHitt,
   resolveRestoredTeamDispatchMode,
   setTeamScheduledDispatchEnabled,
 } from './features/teamDispatch/featureConfig';
@@ -965,6 +967,12 @@ function AppContent({
   /** 离开新建任务页后，仍未发送的临时会话可以被再次打开。 */
   const pendingNewConversationRef = useRef(route.kind === 'chat-new');
   const sessionIdsCreatedInThisPageRef = useRef(new Set<string>());
+  const pendingTeamPanelPromotionRef = useRef<string | null>(null);
+  const consumeNewSessionPromotion = useCallback((id: string) => {
+    if (pendingTeamPanelPromotionRef.current !== id) return false;
+    pendingTeamPanelPromotionRef.current = null;
+    return true;
+  }, []);
   const shareExportMonitorTokensRef = useRef(new Map<string, symbol>());
   const preserveSelectedProjectOnChatNewRef = useRef(false);
   const newConversationPreviousSessionRef = useRef<PendingPreviousSession | null>(null);
@@ -1135,6 +1143,13 @@ function AppContent({
   const sessions = useSessionStore((s) => s.sessions);
   const currentSession = useSessionStore((s) => s.currentSession);
   const routeSessionId = route.kind === 'chat-session' ? route.sessionId : null;
+  useEffect(() => {
+    if (activeNav !== 'chat' || !routeSessionId) return;
+    // A visit can end before the team panel mounts or connects.
+    return () => {
+      if (pendingTeamPanelPromotionRef.current === routeSessionId) pendingTeamPanelPromotionRef.current = null;
+    };
+  }, [activeNav, routeSessionId]);
   useEffect(() => {
     if (!routeSessionId) return;
     const session = currentSession?.session_id === routeSessionId
@@ -2174,6 +2189,9 @@ function AppContent({
     const batchKey = `${sid}:${cursor}`;
     const existingPromise = historyBatchPromisesRef.current.get(batchKey);
     if (existingPromise) return existingPromise;
+    console.info('[Web] history.request', JSON.stringify({
+      session_id: sid, reason: 'pagination_or_prefetch', cursor, batch_sequence: batchSeq,
+    }));
 
     const promise = new Promise<LoadedHistoryBatch | null>((resolve) => {
       let settled = false;
@@ -2367,6 +2385,12 @@ function AppContent({
         }
       }
       if (!response) return null;
+      console.info('[Web] metadata.received', JSON.stringify({
+        session_id: targetSessionId, incoming_processing: response.is_processing,
+        status: response.status, recovery_pending: response.runtime?.recovery_pending,
+        snapshot_turn_revision: snapshotTurnRevision, snapshot_end_revision: snapshotEndRevision,
+        current_turn_revision: useChatStore.getState().getRuntime(targetSessionId)?.turnRevision,
+      }));
       const { queued_session_messages: queuedMessages, can_continue_queued_session_messages: canContinueQueuedMessages, ...session } = response;
       const currentRuntime = useChatStore.getState().getRuntime(targetSessionId);
       const snapshotMatchesCurrentTurn = (currentRuntime?.turnRevision ?? 0) === snapshotTurnRevision;
@@ -2382,6 +2406,11 @@ function AppContent({
         !recoveringExecution && snapshotMatchesCurrentTurn &&
         currentRuntime.processingEndRevision !== snapshotEndRevision
       ) {
+        console.info('[Web] metadata.ignored_busy', JSON.stringify({
+          session_id: targetSessionId, reason: 'live_idle_supersedes_snapshot',
+          snapshot_turn_revision: snapshotTurnRevision, snapshot_end_revision: snapshotEndRevision,
+          current_end_revision: currentRuntime.processingEndRevision,
+        }));
         session.is_processing = false;
         if (session.status === 'processing') session.status = 'idle';
       }
@@ -2492,6 +2521,12 @@ function AppContent({
           })
         ) {
           setProcessing(targetSessionId, session.is_processing);
+          console.info('[Web] metadata.applied', JSON.stringify({
+            session_id: targetSessionId, incoming_processing: response.is_processing,
+            applied_processing: session.is_processing, before_processing: localProcessing,
+            turn_revision: runtime?.turnRevision, snapshot_turn_revision: snapshotTurnRevision,
+            recovering: recoveringExecution, allow_downgrade: allowDowngrade,
+          }));
           if (!session.is_processing) {
             setThinking(targetSessionId, false);
           }
@@ -2525,6 +2560,10 @@ function AppContent({
           && snapshotMatchesCurrentTurn
           && !keepCronOptimistic
         ) {
+          console.info('[Web] metadata.forced_idle', JSON.stringify({
+            session_id: targetSessionId, before_processing: localProcessing,
+            turn_revision: runtime?.turnRevision, snapshot_turn_revision: snapshotTurnRevision,
+          }));
           setProcessing(targetSessionId, false);
           setThinking(targetSessionId, false);
           useWorkspaceStore.getState().patchSession(targetSessionId, {
@@ -2533,6 +2572,14 @@ function AppContent({
           });
         }
       }
+      console.info('[Web] metadata.settled', JSON.stringify({
+        session_id: targetSessionId, incoming_processing: response.is_processing,
+        projected_processing: session.is_processing,
+        local_processing: useChatStore.getState().getRuntime(targetSessionId)?.isProcessing,
+        recovery_pending: recoveryPending, recovering: recoveringExecution,
+        snapshot_matches_turn: snapshotMatchesCurrentTurn, allow_downgrade: allowDowngrade,
+        stale_pause: stalePause, interrupt_settled: interruptSettled,
+      }));
       if (session.session_equipment && typeof session.session_equipment === 'object') {
         restoreSessionEquipment(targetSessionId, session.session_equipment);
       }
@@ -2625,6 +2672,10 @@ function AppContent({
         }
         if (restoredBootstrapMode) {
           useSessionStore.getState().setTeamBootstrapMode(targetSessionId, restoredBootstrapMode);
+        }
+        const restoredEnableHitt = normalizeTeamEnableHitt(sessionRecord?.session_team_enable_hitt);
+        if (restoredEnableHitt !== undefined) {
+          useSessionStore.getState().setTeamEnableHitt(targetSessionId, restoredEnableHitt);
         }
         // 恢复会话时同步独立 Git 身份：后端把 chat.send 提交的设置镜像到 metadata.execution_settings。
         const restoredIdentity = restoredGitIdentity(sessionRecord);
@@ -3329,6 +3380,7 @@ function AppContent({
     const contextEpoch = browserClientCapabilities.getEpoch();
     const forceRefresh = forcedHistoryRefreshRef.current.delete(sessionId);
     const recoveryRefresh = recoveryHistoryRefreshRef.current.delete(sessionId);
+    const historyReason = recoveryRefresh ? 'recovery' : forceRefresh ? 'forced' : 'session_open';
     
     if (!forceRefresh && sessionIdsCreatedInThisPageRef.current.has(sessionId)) {
       releasePendingSessionEvents(sessionId);
@@ -3485,16 +3537,25 @@ function AppContent({
             mergeCronRunUserSeed(messages, sessionId, seed).map((message) => ({ ...message, historyBatchSeq: 1 })),
           ),
         );
-        replaceHistoryMessages(
-          sessionId,
-          retainBubblesArrivedDuringHistory(
-            restored,
-            idsAtHistoryStart,
-            useChatStore.getState().getRuntime(sessionId)?.messages ?? [],
-            isTeamSessionLive(sessionId),
-          ),
-          true,
+        const previousMessages = useChatStore.getState().getRuntime(sessionId)?.messages ?? [];
+        const replacement = retainBubblesArrivedDuringHistory(
+          restored,
+          idsAtHistoryStart,
+          previousMessages,
+          isTeamSessionLive(sessionId),
         );
+        const replacementIds = new Set(replacement.map((message) => message.id));
+        const removedIds = previousMessages
+          .filter((message) => !replacementIds.has(message.id))
+          .map((message) => message.id);
+        console.info('[Web] history.replaced', JSON.stringify({
+          session_id: sessionId, reason: historyReason,
+          before_count: previousMessages.length, restored_count: restored.length, after_count: replacement.length,
+          removed_count: removedIds.length, removed_ids: removedIds.slice(0, 32),
+          snapshot_id: cursorMeta.snapshotId, has_more: cursorMeta.hasMore,
+          turn_revision: useChatStore.getState().getRuntime(sessionId)?.turnRevision,
+        }));
+        replaceHistoryMessages(sessionId, replacement, true);
         setHistoryPagerMeta(sessionId, {
           nextCursor: cursorMeta.nextCursor,
           hasMore: cursorMeta.hasMore,
@@ -3743,6 +3804,10 @@ function AppContent({
     releasePendingSessionEvents(sessionId);
 
     // 调用历史会话接口
+    console.info('[Web] history.request', JSON.stringify({
+      session_id: sessionId, reason: historyReason, cursor: null, limit: 50,
+      turn_revision: existingRuntime?.turnRevision, recovery_revision: recoveryTurnRevision,
+    }));
     void (async () => {
       try {
         await requestWithClientContextRetry(request, HISTORY_GET_METHOD, {
@@ -4304,6 +4369,7 @@ function AppContent({
       if (pendingBootstrapMode) {
         sessionStore.setTeamBootstrapMode(newSid, pendingBootstrapMode);
       }
+      sessionStore.setTeamEnableHitt(newSid, resolveNewSessionEnableHitt(pendingRuntime?.teamEnableHitt));
       if (usePlanStore.getState().isActive(NEW_CONVERSATION_ID)) {
         usePlanStore.getState().setActive(newSid, true, {
           explicitEntry: usePlanStore.getState().hasPendingExplicitEntry(NEW_CONVERSATION_ID),
@@ -4318,6 +4384,7 @@ function AppContent({
       createdSession.is_processing = false;
       useWorkspaceStore.getState().upsertSession(createdSession, { isNew: true });
       sessionIdsCreatedInThisPageRef.current.add(newSid);
+      pendingTeamPanelPromotionRef.current = runtimeSettings.mode === 'team' ? newSid : null;
       useChatStore.getState().setProcessing(NEW_CONVERSATION_ID, false);
       useChatStore.getState().setProcessing(newSid, false);
       adoptConversationPanelState(newSid);
@@ -4578,6 +4645,10 @@ function AppContent({
         if (newConvBootstrapMode) {
           useSessionStore.getState().setTeamBootstrapMode(newSid, newConvBootstrapMode);
         }
+        useSessionStore.getState().setTeamEnableHitt(
+          newSid,
+          resolveNewSessionEnableHitt(newConvSwarmflow?.teamEnableHitt),
+        );
         pendingNewConversationRef.current = false;
         useSessionStore.getState().removeRuntime(NEW_CONVERSATION_ID);
         // Plan 开关是按 session 存的。欢迎页上开关记在 'new' 名下，这里必须搬到真实
@@ -4597,6 +4668,7 @@ function AppContent({
         usePlanStore.getState().removeRuntime(NEW_CONVERSATION_ID);
         useWorkspaceStore.getState().upsertSession(createdSession, { isNew: true });
         sessionIdsCreatedInThisPageRef.current.add(newSid);
+        pendingTeamPanelPromotionRef.current = runtimeSettings.mode === 'team' ? newSid : null;
         useChatStore.getState().setProcessing(NEW_CONVERSATION_ID, false);
         adoptConversationPanelState(newSid);
         sessionIdRef.current = newSid;
@@ -5660,7 +5732,6 @@ function AppContent({
     && isConversationMissing(routeSessionId, true, sessions);
   const showConversationNotFound = route.kind === 'not-found' || routeSessionMissing;
 const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFound && !shouldFullscreen;
-  const isNewSessionPromotion = Boolean(sessionId && sessionIdsCreatedInThisPageRef.current.has(sessionId));
   const composerFocusKey = showConversationNotFound ? null : `${sessionId}:${composerFocusNonce}`;
   const activeApplicationPlugin = visibleApplicationPlugins.find(
     (plugin) => plugin.nav_key === activeNav,
@@ -6175,7 +6246,7 @@ const showWorkspaceDivider = effectiveTeamAreaExpanded && !showConversationNotFo
                     webUIPanels={webUIPanels}
                     sessionId={sessionId}
                     project={sessionProject}
-                    isNewSessionPromotion={isNewSessionPromotion}
+                    consumeNewSessionPromotion={consumeNewSessionPromotion}
                     teamAreaExpanded={panelExpanded}
                     teamAreaActiveTab={teamAreaActiveTab}
                     teamAreaActiveDetailTab={teamAreaActiveDetailTab}
