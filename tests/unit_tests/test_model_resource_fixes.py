@@ -30,6 +30,7 @@ async def test_legacy_models_list_keeps_editable_key_but_hides_login_key(monkeyp
         "model_client_config": {
             "model_name": "login", "api_base": "https://example.com/v1",
             "api_key": "test-login-key", "client_provider": "OpenAI",
+            "custom_headers": {"Authorization": "test-login-header"},
         },
     }]
     monkeypatch.setattr(models_handlers, "get_config", lambda: {"models": {"defaults": [], "groups": []}})
@@ -48,6 +49,7 @@ async def test_legacy_models_list_keeps_editable_key_but_hides_login_key(monkeyp
     assert local["has_api_key"]
     assert login["api_key"] == ""
     assert login["read_only"]
+    assert "custom_headers" not in login
     assert "test-login-key" not in str(response)
 
 
@@ -90,6 +92,22 @@ def test_upsert_preserves_omitted_secret_and_encrypts_rotation(catalog_state, mo
     assert saved["model_client_config"]["api_key"] == "enc:new"
     saved = config_module.upsert_model_resource({"model_id": "mdl_a", "model_client_config": {"api_key": "enc:new"}})
     assert saved["model_client_config"]["api_key"] == "enc:new"
+
+
+def test_new_model_does_not_depend_on_config_template(catalog_state, monkeypatch):
+    def missing_template():
+        raise RuntimeError("template not found")
+
+    monkeypatch.setattr("jiuwenswarm.common.utils._find_config_template_path", missing_template)
+    saved = config_module.upsert_model_resource({
+        "model_id": "mdl_no_template", "model_client_config": {
+            "model_name": "new-model", "client_provider": "OpenAI",
+            "api_base": "https://example.com/v1", "api_key": "test-key",
+        },
+    })
+
+    assert saved["model_id"] == "mdl_no_template"
+    assert any(entry["model_id"] == "mdl_no_template" for entry in catalog_state["models"]["defaults"])
 
 
 def test_upsert_honours_explicit_non_default_on_singleton_group(catalog_state):

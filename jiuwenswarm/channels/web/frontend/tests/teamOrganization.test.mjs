@@ -1,4 +1,6 @@
 import test, { after } from 'node:test';
+import { dedupeSessionMetadataRequest, metadataRequestKey } from '../src/services/sessionMetadataDedup.ts';
+
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
@@ -2761,6 +2763,8 @@ for (const newerAction of ['child-progress', 'owner-input']) {
     const response = new Promise(resolve => { complete = resolve; });
     const refresh = loadCallback('App.tsx', 'fetchSessionMetadata', {
       useChatStore, request: async () => response, sessionIdRef: { current: 'other-session' },
+      browserClientCapabilities: { getEpoch: () => 0 },
+      dedupeSessionMetadataRequest, metadataRequestKey,
       upsertSessionMetadata() {}, useWorkspaceStore: { getState: () => ({ upsertSession() {} }) },
       setProcessing: chat.setProcessing, setThinking: chat.setThinking,
       isOrganizationOwnerStopped, setOrganizationOwnerStopped, organizationOwnerStateRevision,
@@ -3017,6 +3021,7 @@ test('expanded Team entry passes the selected Team task board into the real rend
     React, isTeam: true, TeamMembersPanel: () => null, teamMembers: [], teamTasks: tasks,
     teamConnectionPresentation: null, teamAreaSelectedMemberId: '', teamAreaActiveDetailTab: 'group',
     teamHistoryMessages: [], setTeamAreaSelectedMemberId: () => {}, setTeamAreaActiveDetailTab: () => {},
+    onSendTeamMemberMessage: undefined,
   };
   const code = ts.transpileModule(`const render = ${callback};`, { compilerOptions: {
     target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None, jsx: ts.JsxEmit.React,

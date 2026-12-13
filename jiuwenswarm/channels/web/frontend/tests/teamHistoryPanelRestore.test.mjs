@@ -33,6 +33,28 @@ test('historical send_message retains arguments and confirmed partial multicast 
   assert.deepEqual(result.tool_output, output);
 });
 
+test('historical tool results without an explicit verdict follow the live normalizer', () => {
+  // Claude / Codex teammates persist MCP tool results with only result text, no success field.
+  const common = { mode: 'team.work.normal', role: 'teammate', session_id: 'session-1', member_name: 'claude-dev-1' };
+  const record = (id, fields) => ({
+    ...common,
+    event_type: 'chat.tool_result',
+    timestamp: 1_700_000_001_000,
+    tool_name: 'mcp__openjiuwen-team__send_message',
+    tool_call_id: id,
+    ...fields,
+  });
+  const state = parseTeamHistoryPanelRecords([
+    record('ok', { result: 'Message Already sent from claude-dev-1 to user Success' }),
+    record('failed-status', { tool_result: { tool_name: 'bash', tool_call_id: 'failed-status', status: 'error', result: 'boom' } }),
+    record('explicit', { tool_result: { tool_name: 'bash', tool_call_id: 'explicit', success: false, result: 'denied' } }),
+  ], 'session-1');
+  const verdict = (id) => state.executionEvents.find((event) => event.kind === 'tool_result' && event.tool_call_id === id)?.tool_success;
+  assert.equal(verdict('ok'), true);
+  assert.equal(verdict('failed-status'), false);
+  assert.equal(verdict('explicit'), false);
+});
+
 function shutdownResultRecord(fields) {
   return {
     mode: 'team',
@@ -496,4 +518,16 @@ test('snapshot merge keeps history progress_frozen when snapshot omits it', () =
   assert.equal(merged.progress_frozen, true);
   assert.equal(merged.progress_frozen_at, 1_500);
   assert.equal(merged.timestamp, 2_000);
+});
+
+test('history preserves unknown execution state and does not replace known execution state with lifecycle status', () => {
+  const state = parseTeamHistoryPanelRecords([
+    memberEventRecord({ type: 'team.member.registered', member_id: 'legacy', status: 'idle' }),
+    memberEventRecord({ type: 'team.member.registered', member_id: 'writer', status: 'busy', execution_status: 'running' }),
+    memberEventRecord({ type: 'team.member.status_changed', member_id: 'writer', new_status: 'ready' }),
+    { mode: 'team', role: 'teammate', member_name: 'writer', event_type: 'chat.tool_call', timestamp: 1_700_000_001_000,
+      tool_call: { name: 'read_file', arguments: {} } },
+  ], 'session-1');
+  assert.equal(state.members.find(member => member.member_id === 'legacy').execution_status, undefined);
+  assert.equal(state.members.find(member => member.member_id === 'writer').execution_status, 'running');
 });
