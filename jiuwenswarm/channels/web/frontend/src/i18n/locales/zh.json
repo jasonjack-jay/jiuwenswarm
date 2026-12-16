@@ -1,4 +1,11 @@
 {
+  "chatParams": {
+    "invalid": "聊天自定义参数格式错误或超过限制。",
+    "denied": "扩展拒绝了本次聊天请求：{{reason}}",
+    "timeout": "聊天自定义参数处理超时。",
+    "unavailable": "聊天自定义参数扩展服务暂不可用。",
+    "invalidResult": "聊天自定义参数扩展返回了无效结果。"
+  },
   "webuiExtensions": {
     "startupFailed": "无法加载本次部署的工作台扩展。",
     "packageInUse": "有工作台扩展正在使用，变更尚未在此页面生效。",
@@ -5737,8 +5744,10 @@
         "memberUnavailable": "所选专家不可用或不兼容团队。",
         "packageValidationError": "专家团包校验失败：{{reason}}",
         "createSuccess": "专家团「{{name}}」已创建。",
+        "createdPending": "专家团「{{name}}」已创建，尚未安装。请在「扩展」中连接 {{connectors}}，再到专家团详情页安装。",
         "installSuccess": "专家团「{{name}}」已安装。",
         "uploadSuccess": "专家团包 {{id}} 已导入，请在我的专家团中查看。",
+        "connectorsPending": "安装失败。请在「扩展」中连接 {{connectors}}，再到专家团详情页重试。",
         "uploadError": "专家团包导入失败，请检查文件后重试。",
         "catalogEmpty": "暂无可展示的专家团",
         "mineEmpty": "还没有我的专家团",
@@ -6975,6 +6984,8 @@
       "batchConnectIncomplete": "部分连接器未能连接，需要授权或凭据：{{names}}",
       "mcpCreated": "连接器已创建成功。",
       "mcpCreatedAndConnected": "连接器已创建并连接成功。",
+      "mcpUpdated": "连接器已保存成功。",
+      "mcpUpdatedAndConnected": "连接器已保存并连接成功。",
       "pluginInstalled": "插件安装成功。",
       "pluginUninstalled": "插件卸载成功。",
       "pluginUpdated": "插件已更新。"
@@ -7015,11 +7026,15 @@
       "key": "键",
       "value": "值",
       "bearerTokenEnvKey": "Bearer令牌环境变量",
+      "bearerTokenEnvKeyHint": "连接时自动拼成 Authorization: Bearer <变量实际值>。",
       "headers": "标头",
       "headersRequest": "请求头",
       "headersHint": "可选。鉴权示例：键 Authorization，值 Bearer ${MCP_BEARER_TOKEN}。",
       "headersFromEnv": "来自环境变量的标头",
+      "headersFromEnvValuePlaceholder": "环境变量名，如 AUTH_TOKEN",
       "envPassthrough": "环境变量传递",
+      "envPassthroughHint": "值取自本机同名环境变量。",
+      "envPassthroughPlaceholder": "如 API_KEY",
       "envVarName": "环境变量名",
       "timeoutS": "超时（秒）",
       "timeoutSHint": "可选",
@@ -7031,6 +7046,7 @@
       "addJson": "添加JSON代码",
       "addJsonHint": "请从 MCP Servers 的介绍页面复制配置 JSON（优先使用 NPX 或 UVX 配置），并粘贴到输入框中。",
       "addJsonHintHttpOnly": "请粘贴远程 MCP Servers 配置 JSON（需含 url；可含 streamable-http / sse；不支持 stdio / NPX / UVX）。",
+      "optional": "（可选）",
       "removeRow": "移除该行",
       "addRow": "添加一行"
     },

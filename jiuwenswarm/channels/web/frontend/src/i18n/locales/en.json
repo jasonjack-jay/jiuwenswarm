@@ -1,4 +1,11 @@
 {
+  "chatParams": {
+    "invalid": "Custom chat parameters are invalid or exceed the limit.",
+    "denied": "An extension rejected this chat request: {{reason}}",
+    "timeout": "Preparing custom chat parameters timed out.",
+    "unavailable": "The custom chat parameter extension service is unavailable.",
+    "invalidResult": "The custom chat parameter extension returned an invalid result."
+  },
   "webuiExtensions": {
     "startupFailed": "The workspace extensions could not be loaded.",
     "packageInUse": "A workspace extension is in use. The change is pending on this page.",
@@ -5740,8 +5747,10 @@
         "memberUnavailable": "A selected Expert is unavailable or not Team-compatible.",
         "packageValidationError": "Expert Team package validation failed: {{reason}}",
         "createSuccess": "Expert Team \"{{name}}\" was created.",
+        "createdPending": "Created \"{{name}}\". Connect {{connectors}} in Extensions, then install from team details.",
         "installSuccess": "Expert Team \"{{name}}\" was installed.",
         "uploadSuccess": "Expert Team package {{id}} was imported. Review it in My Expert Teams.",
+        "connectorsPending": "Installation failed. Connect {{connectors}} in Extensions, then retry from team details.",
         "uploadError": "Unable to import the Expert Team package. Check the file and try again.",
         "catalogEmpty": "No Expert Teams to show",
         "mineEmpty": "You do not have any Expert Teams yet",
@@ -6978,6 +6987,8 @@
       "batchConnectIncomplete": "Some connectors were not connected; they need authorization or credentials: {{names}}",
       "mcpCreated": "Connector created successfully.",
       "mcpCreatedAndConnected": "Connector created and connected successfully.",
+      "mcpUpdated": "Connector saved successfully.",
+      "mcpUpdatedAndConnected": "Connector saved and connected successfully.",
       "pluginInstalled": "Plugin installed successfully.",
       "pluginUninstalled": "Plugin uninstalled successfully.",
       "pluginUpdated": "Plugin updated."
@@ -7018,11 +7029,15 @@
       "key": "Key",
       "value": "Value",
       "bearerTokenEnvKey": "Bearer token env var",
+      "bearerTokenEnvKeyHint": "Automatically sent as Authorization: Bearer <resolved value> at connect time.",
       "headers": "Headers",
       "headersRequest": "Request headers",
       "headersHint": "Optional. Auth example: key Authorization, value Bearer ${MCP_BEARER_TOKEN}.",
       "headersFromEnv": "Headers from env var",
+      "headersFromEnvValuePlaceholder": "Env variable name, e.g. AUTH_TOKEN",
       "envPassthrough": "Env passthrough",
+      "envPassthroughHint": "Value is taken from the env var of the same name.",
+      "envPassthroughPlaceholder": "e.g. API_KEY",
       "envVarName": "Env var name",
       "timeoutS": "Timeout (seconds)",
       "timeoutSHint": "Optional",
@@ -7034,6 +7049,7 @@
       "addJson": "Add JSON config",
       "addJsonHint": "Copy the config JSON from the MCP server's docs (prefer NPX or UVX config) and paste it below.",
       "addJsonHintHttpOnly": "Paste a remote MCP Servers JSON config (must include url; streamable-http / sse supported; stdio / NPX / UVX are not supported).",
+      "optional": "(optional)",
       "removeRow": "Remove row",
       "addRow": "Add row"
     },
