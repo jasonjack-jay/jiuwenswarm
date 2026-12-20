@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import weakref
 from collections import Counter
 from collections.abc import Awaitable, Mapping
@@ -3508,9 +3509,10 @@ class JiuWenSwarmDeepAdapter:
             profile
         )
         path = self._skill_retrieval_profile_path(self._parent_session_id)
-        temporary = path.with_name(
-            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
+        # Keep the temporary name independent of the session id. Long session
+        # ids can make the legacy ``.<final-name>.<pid>.<thread>.tmp`` path
+        # exceed Windows MAX_PATH even when the final profile path fits.
+        temporary = path.with_name(f".{uuid.uuid4().hex}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             descriptor = os.open(
@@ -12130,10 +12132,19 @@ class JiuWenSwarmDeepAdapter:
             logger.warning("[JiuWenSwarmDeepAdapter] CronBudgetRail create failed: %s", exc)
             return None
 
-    def _build_circuit_breaker_rail(self) -> CircuitBreakerRail | None:
+    def _build_circuit_breaker_rail(
+        self,
+        config_base: dict[str, Any] | None = None,
+    ) -> CircuitBreakerRail | None:
         try:
-            guard_cfg = (get_config() or {}).get("execution_guard") or {}
-            cb_cfg = guard_cfg.get("circuit_breaker") or {}
+            from jiuwenswarm.enterprise.config.effective.circuit_breaker_config import (
+                resolve_circuit_breaker_cfg,
+            )
+
+            cb_cfg = resolve_circuit_breaker_cfg(
+                config_base,
+                config_cache=getattr(self, "_config_base_cache", None),
+            )
             if cb_cfg.get("enabled", False) is not True:
                 logger.info("[JiuWenSwarmDeepAdapter] CircuitBreakerRail disabled by config")
                 return None
@@ -12658,7 +12669,11 @@ class JiuWenSwarmDeepAdapter:
                 "_session_messaging_route_rail",
                 self._build_session_messaging_route_rail,
             ),
-            _RailBuildInfo("_circuit_breaker_rail", self._build_circuit_breaker_rail),
+            _RailBuildInfo(
+                "_circuit_breaker_rail",
+                self._build_circuit_breaker_rail,
+                {"config_base": config_base},
+            ),
             _RailBuildInfo("_cron_budget_rail", self._build_cron_budget_rail),
             _RailBuildInfo("_avatar_rail", self._build_avatar_rail),
             _RailBuildInfo("_memory_forbidden_rail", self._build_memory_forbidden_rail),
@@ -13441,7 +13456,18 @@ class JiuWenSwarmDeepAdapter:
     def _installed_permission_profile(self) -> str:
         if self._enable_auto_permission:
             return "automatic"
-        return "default" if self._permission_rail is not None else "full_access"
+        rail = self._permission_rail
+        if rail is None:
+            return "full_access"
+        if not self._allows_session_permission_selection():
+            return "default"
+
+        # Full access can retain a rail for always-on checks such as host_guard.
+        snapshot = rail.installed_permission_config()
+        enabled = snapshot.get("enabled") if isinstance(snapshot, dict) else None
+        if not isinstance(enabled, bool):
+            raise RuntimeError("permission_rail_snapshot_invalid")
+        return "default" if enabled else "full_access"
 
     def session_permission_status(self, session_id: str) -> dict[str, Any] | None:
         """Expose only existing session installation and work state to Host controls."""
@@ -20783,7 +20809,6 @@ class JiuWenSwarmDeepAdapter:
         self, request: AgentRequest, inputs: dict[str, Any],
     ) -> AsyncIterator[AgentResponseChunk]:
         """Project application execution facts around the existing session stream."""
-        import uuid
         from jiuwenswarm.runtime.client_tools import (
             APPLICATION_RUN_REF, _APPLICATION_RUNS, application_tool_cards, parse_client_tools,
         )
@@ -25760,7 +25785,7 @@ class JiuWenSwarmDeepAdapter:
 
 
     def _restored_permission_fresh_input(self, request: AgentRequest | None) -> bool:
-        """Select only a cold, unowned full batch replaced by actual user text."""
+        """Select an unowned, unanswered batch that fresh user text may supersede."""
         if request is None or not self._is_host_permission_update_input(request):
             return False
         params = request.params if isinstance(request.params, dict) else {}
@@ -25777,7 +25802,9 @@ class JiuWenSwarmDeepAdapter:
         if (self._permission_work_pending(sid, include_core_interrupt=False)
                 or self._goal_record_is_active()):
             return False
-        return unanswered_permission_batch(self._instance, sid, self._deep_agent_loop_session_id()) is not None
+        return unanswered_permission_batch(
+            self._instance, sid, self._deep_agent_loop_session_id(), include_ask_user=request.channel_id == "web",
+        ) is not None
 
 
 
@@ -25849,7 +25876,6 @@ class JiuWenSwarmDeepAdapter:
 
 
     async def _register_static_mcp_server(self, cfg: McpServerConfig, *, tag: str) -> bool:
-        import uuid
         if self._instance is None:
             return False
         if str(cfg.client_type).strip().lower() == "stdio":
