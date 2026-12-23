@@ -7,6 +7,9 @@
     "invalidResult": "The custom chat parameter extension returned an invalid result."
   },
   "webuiExtensions": {
+    "entryCleared": "The entry page was cleared. Reload to continue.",
+    "entryTimeout": "The entry page did not respond. Try again.",
+    "entryUnavailable": "The current entry could not be verified. Reload to continue.",
     "startupFailed": "The workspace extensions could not be loaded.",
     "packageInUse": "A workspace extension is in use. The change is pending on this page.",
     "retry": "Retry"
@@ -502,6 +505,7 @@
       "updating": "Updating the workflow from your request…",
       "updateError": "Could not update the workflow. Please try again later.",
       "bootstrapError": "Failed to build the workflow. Please try again later.",
+      "sendInterrupted": "You switched canvases before the message was sent. Your draft is still here.",
       "notImplemented": "Not implemented",
       "send": "Send",
       "running": "The design leader is working…",
@@ -512,7 +516,6 @@
       "removeAttachment": "Remove reference",
       "attachHint": "Images, video, or audio. Up to 5 images, 1 video, and 1 audio file.",
       "limitImages": "You can attach at most 5 reference images.",
-      "multipleMentions": "Referencing several nodes with @ in one message is not supported yet. Reference one node at a time.",
       "limitVideo": "You can attach at most 1 reference video.",
       "limitAudio": "You can attach at most 1 reference audio file.",
       "tooLarge": "File is larger than 6MB. Use a smaller file or a local path.",
@@ -523,9 +526,12 @@
       "controlLabel": "Run controls",
       "execute": "Run",
       "continue": "Continue",
+      "musicDisabled": "Music generation is switched off. Enable Music Generation in Settings and try again.",
+      "musicFallback": "Music generation failed ({{reason}}). The film uses a silent track.",
       "retryFailed": "Retry failed nodes",
       "running": "Running…",
       "moreActions": "More run actions",
+      "referenceConflict": "Uploads changed in another session. Copy your unsaved edits, then reload the canvas to resume saving.",
       "restart": "Rerun workflow",
       "cancel": "Cancel"
     },
@@ -2513,7 +2519,9 @@
         "humanAgentNotEnabled": "Human members are not enabled for this team, so $ cannot address a member. To reach an AI member, use @member_name instead.",
         "noTeamBackend": "Team backend not ready, please try again later",
         "agentUnavailable": "Target member not available, please check the member name",
-        "sendFailed": "Failed to send message, please try again later"
+        "sendFailed": "Failed to send message, please try again later",
+        "modelSwitchBusy": "Members of the team are still executing, so the model cannot be switched yet. Send the message again once the team has stopped.",
+        "modelSwitchFailed": "The model could not be switched. The team was left unchanged. Pause the team, then send the message again."
       }
     }
   },
@@ -2962,6 +2970,7 @@
     "placeholderCompacting": "Context compression in progress. Messages are temporarily disabled",
     "modelNotConfigured": "No model is configured yet. Configure one in Settings → Models, or sign in to get the limited-time free models.",
     "modelOutputLimit": "The model reached its output limit before completing the response. In Settings → Models, check and increase the model's maximum output per request, then try again.",
+    "sseOutboundOverflow": "The reply arrived too quickly to display completely. Refresh the page to view the saved full result.",
     "modelApiKeyRejected": "The model provider rejected the API key. Check it in Settings → Models, then try again.",
     "modelNameAmbiguousHint": "Multiple model entries share this name, so the target model cannot be determined. For a conversation, re-select a specific model in the model picker. For a scheduled task, edit the task and re-pick its model, or delete and recreate the task (changing the model inside the run session does not update the task).",
     "sessionArchived": "This session has been archived. Restore it or start a new session to continue.",
@@ -3348,6 +3357,9 @@
       "compactDoneWithoutStats": "✓ Context compacted",
       "compactIncomplete": "Compaction did not finish. Try again later.",
       "compactFailed": "Compaction failed: network error or request timeout.",
+      "compactFailedDetail": "Compaction failed: {{reason}}",
+      "compactForbidden": "This operation is not supported.",
+      "compactLost": "The compaction task was lost. Please try again.",
       "planTeamUnsupported": "Plan mode is only available for single agents, not team sessions.",
       "goalNone": "This session has no ongoing goal.",
       "goalCurrent": "Current goal ({{status}}): {{objective}}",
@@ -3441,6 +3453,10 @@
     "pending": "Pending",
     "completed": "Completed",
     "cancelled": "Cancelled"
+  },
+  "moaModel": {
+    "toggleLabel": "MoA",
+    "busyHint": "Cannot change MoA while a reply is in progress"
   },
   "plan": {
     "toolbarTag": "Plan",

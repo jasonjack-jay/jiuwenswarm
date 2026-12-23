@@ -119,6 +119,7 @@ import {
   type FetchHistoryCursorBatchResult,
   type HistoryRestoreFailure,
 } from './features/historyRestore';
+import { restoreCompactOperationFromHistory } from './components/ChatPanel/slashCommands/registry';
 import {
   canApplyHistoryCursorBatch,
   prefetchHistoryBatches,
@@ -169,6 +170,7 @@ import {
 import {
   AgentMode,
   MediaItem,
+  type Permission,
   type ChatInputProvenance,
   type ChatSendOptions,
   UserAnswer,
@@ -239,6 +241,7 @@ import {
   resetNewConversationRuntime,
 } from './multi-session/state/newConversationLifecycle';
 import { resolveNewConversationProjectDir } from './multi-session/state/newConversationProject';
+import { isModelGroupMoaToggleVisible } from './multi-session/state/conversationModelSelection';
 import { clearAttachmentDrafts } from './features/sessionAssets/attachmentDraftRegistry';
 import { clearQueuedDesktopLocalFiles } from './features/workspace/localFilePicker';
 import { toDisplaySessionTitle } from './utils/documentMessage';
@@ -3124,7 +3127,7 @@ function AppContent({
           'session.permission.get', { session_id: targetId },
         );
         const currentMode = useSessionStore.getState().getRuntime(targetId)?.mode;
-        if (state.read_only || (currentMode !== 'agent' && currentMode !== 'team')) {
+        if (state.read_only || (currentMode !== 'agent' && currentMode !== 'team' && currentMode !== 'ptc')) {
           throw new Error(t('chat.sessionModeSwitch.busy'));
         }
         const confirmed = readSessionPermissionSelection(state.permission_selection);
@@ -3243,6 +3246,46 @@ function AppContent({
     }).catch(() => undefined);
     return () => { disposed = true; };
   }, [canControlPermission, isConnected, isProcessing, mode, request, sessionId]);
+
+  const ensurePtcPermissionForModeSwitch = useCallback(async (
+    targetSessionId: string,
+    currentMode: AgentMode | undefined,
+    targetMode: AgentMode,
+  ): Promise<boolean> => {
+    if (currentMode !== 'ptc' && targetMode !== 'ptc') return true;
+
+    const warnAboutPtcPermission = () => {
+      toast.open({ content: t('chat.ptc.requiresFullAccessNotice'), variant: 'warning' });
+    };
+
+    const pendingRequest = permissionRequestsRef.current.get(targetSessionId);
+    if (pendingRequest && !(await pendingRequest)) return false;
+
+    let draft = permissionDraftsRef.current[targetSessionId];
+    if (draft && targetSessionId !== NEW_CONVERSATION_ID) {
+      if (draft.profile === 'full_access' && !(await commitPermissionDraft(targetSessionId))) return false;
+      draft = permissionDraftsRef.current[targetSessionId];
+    }
+
+    let runtimeSelection = useSessionStore.getState().getRuntime(targetSessionId)?.permissionSelection;
+    let profile: Permission | undefined = draft?.profile
+      ?? runtimeSelection?.profile
+      ?? (targetSessionId === NEW_CONVERSATION_ID || targetSessionId === sessionIdRef.current
+        ? composerPermissionProfile ?? resolveComposerPermissionProfile(serverConfig)
+        : undefined);
+    if (profile === 'full_access') return true;
+
+    await savePermissionSilent({ permissions_profile: 'full_access' });
+    runtimeSelection = useSessionStore.getState().getRuntime(targetSessionId)?.permissionSelection;
+    draft = permissionDraftsRef.current[targetSessionId];
+    profile = targetSessionId === NEW_CONVERSATION_ID
+      ? draft?.profile
+      : runtimeSelection?.profile;
+    if (profile === 'full_access') return true;
+
+    warnAboutPtcPermission();
+    return false;
+  }, [composerPermissionProfile, savePermissionSilent, serverConfig, t]);
 
   const applyConfigSaveUiState = useCallback((appliedWithoutRestart: boolean) => {
     setConfigError(null);
@@ -3881,6 +3924,10 @@ function AppContent({
           summaries: info.summaries,
         });
       },
+      onCompactTaskReplay: (task) => {
+        // 刷新后恢复 /compact 任务：进行中继续轮询，终态直接显示结果。
+        void restoreCompactOperationFromHistory(sessionId, task, useChatStore.getState().addMessage);
+      },
       onPendingQuestionReplay: (items) => {
         const chatStore = useChatStore.getState();
         chatStore.ensureRuntime(sessionId);
@@ -4142,7 +4189,7 @@ function AppContent({
     // 模式，无论当前会话是什么模式、也无论有没有未发送的集群模式草稿，跳转会话都要回到单
     // agent 模式（bug003）。
     const nextMode = options.forceMode ?? resolvedEntrySettings.mode;
-    const { selectedModelName, selectedModelSelection } = resolvedEntrySettings;
+    const { selectedModelName, selectedModelSelection, moaModelEnabled } = resolvedEntrySettings;
     setChatWelcomeVariant(options.welcomeVariant ?? null);
     const selectedProject = options.project ?? useWorkspaceStore.getState().selectedProject;
     const projectDir = resolveNewConversationProjectDir(
@@ -4164,7 +4211,13 @@ function AppContent({
       && pendingNewRuntime?.agentGroupSelectionIntent.kind === 'select'
       ? pendingNewRuntime.agentGroupSelectionIntent
       : null;
-    resetNewConversationRuntime({ mode: nextMode, selectedModelName, selectedModelSelection, projectDir });
+    resetNewConversationRuntime({
+      mode: nextMode,
+      selectedModelName,
+      selectedModelSelection,
+      ...(moaModelEnabled !== undefined ? { moaModelEnabled } : {}),
+      projectDir,
+    });
     if (pendingAgentSelection) {
       useSessionStore.getState().setAgentSelectionIntent(NEW_CONVERSATION_ID, pendingAgentSelection);
     }
@@ -4327,12 +4380,13 @@ function AppContent({
     // A prompt already sent (including one still being prepared) keeps the mode it was sent in.
     if (chatRuntime?.isProcessing || chatRuntime?.modeSwitchPending || isPromptSubmitInFlight(currentId)) return false;
     const currentSessionRuntime = useSessionStore.getState().getRuntime(currentId);
+    const currentMode = currentSessionRuntime?.mode;
     if ((currentSessionRuntime?.agentGroupBinding || currentSessionRuntime?.agentGroupBindingPending) && targetMode !== 'team') return false;
+    if (!(await ensurePtcPermissionForModeSwitch(currentId, currentMode, targetMode))) return false;
     if (currentId === NEW_CONVERSATION_ID) {
       setMode(NEW_CONVERSATION_ID, targetMode);
       return true;
     }
-    const currentMode = currentSessionRuntime?.mode;
     const inPlace = canSwitchSessionModeInPlace(
       { enterprise: isEnterprise(), transport: getWebTransport() },
       currentMode,
@@ -4343,7 +4397,7 @@ function AppContent({
     }
     enterNewConversation(targetMode);
     return false;
-  }, [enterNewConversation, setMode, switchSessionModeInPlace]);
+  }, [ensurePtcPermissionForModeSwitch, enterNewConversation, setMode, switchSessionModeInPlace]);
 
   const handleSessionInputIntent = useCallback((targetSessionId: string) => {
     if (!targetSessionId || targetSessionId === NEW_CONVERSATION_ID) return;
@@ -4403,6 +4457,7 @@ function AppContent({
       mode: pendingRuntime?.mode ?? mode,
       selectedModelName: sessionStore.getEffectiveModelName(NEW_CONVERSATION_ID),
       selectedModelSelection: pendingRuntime?.selectedModelSelection ?? null,
+      moaModelEnabled: pendingRuntime?.moaModelEnabled ?? true,
       projectDir: pendingRuntime?.projectDirectory ?? null,
       persistSession: false,
     };
@@ -4440,6 +4495,12 @@ function AppContent({
       }
       if (runtimeSettings.selectedModelName) createParams.model_name = runtimeSettings.selectedModelName;
       if (pendingRuntime?.selectedModelSelection) createParams.model_selection = pendingRuntime.selectedModelSelection;
+      if (isModelGroupMoaToggleVisible({
+        mode: runtimeSettings.mode,
+        selectedModelSelection: runtimeSettings.selectedModelSelection,
+      })) {
+        createParams.moa_model_enabled = runtimeSettings.moaModelEnabled !== false;
+      }
       if (workContext.project_id) createParams.project_id = workContext.project_id;
       if (workContext.project_dir) createParams.project_dir = workContext.project_dir;
 
@@ -4476,6 +4537,10 @@ function AppContent({
         void request('session.selection.set', {
           session_id: newSid,
           model_selection: pendingRuntime.selectedModelSelection,
+          ...(isModelGroupMoaToggleVisible({
+            mode: runtimeSettings.mode,
+            selectedModelSelection: runtimeSettings.selectedModelSelection,
+          }) ? { moa_model_enabled: runtimeSettings.moaModelEnabled !== false } : {}),
         }).catch((error) => {
           console.warn('Failed to persist model selection for new session:', error);
         });
@@ -4639,6 +4704,7 @@ function AppContent({
         mode: newRuntime?.mode ?? mode,
         selectedModelName: useSessionStore.getState().getEffectiveModelName(NEW_CONVERSATION_ID),
         selectedModelSelection: newRuntime?.selectedModelSelection ?? null,
+        moaModelEnabled: newRuntime?.moaModelEnabled ?? true,
         projectDir: newRuntime?.projectDirectory ?? null,
         persistSession: persistCommand.persistSession,
       };
@@ -4677,6 +4743,12 @@ function AppContent({
         }
         if (runtimeSettings.selectedModelSelection?.type === 'model_group') {
           createParams.model_selection = runtimeSettings.selectedModelSelection;
+          if (isModelGroupMoaToggleVisible({
+            mode: runtimeSettings.mode,
+            selectedModelSelection: runtimeSettings.selectedModelSelection,
+          })) {
+            createParams.moa_model_enabled = runtimeSettings.moaModelEnabled !== false;
+          }
         } else if (runtimeSettings.selectedModelName) {
           createParams.model_name = runtimeSettings.selectedModelName;
         }
@@ -4722,6 +4794,10 @@ function AppContent({
           void request('session.selection.set', {
             session_id: newSid,
             model_selection: newRuntime.selectedModelSelection,
+            ...(isModelGroupMoaToggleVisible({
+              mode: runtimeSettings.mode,
+              selectedModelSelection: runtimeSettings.selectedModelSelection,
+            }) ? { moa_model_enabled: runtimeSettings.moaModelEnabled !== false } : {}),
           }).catch((error) => {
             console.warn('Failed to persist model selection for new session:', error);
           });

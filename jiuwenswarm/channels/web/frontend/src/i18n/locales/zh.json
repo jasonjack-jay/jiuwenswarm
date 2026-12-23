@@ -7,6 +7,9 @@
     "invalidResult": "聊天自定义参数扩展返回了无效结果。"
   },
   "webuiExtensions": {
+    "entryCleared": "入口页面已关闭，请重新加载。",
+    "entryTimeout": "入口页面未响应，请重试。",
+    "entryUnavailable": "无法确认当前入口，请重新加载。",
     "startupFailed": "无法加载本次部署的工作台扩展。",
     "packageInUse": "有工作台扩展正在使用，变更尚未在此页面生效。",
     "retry": "重试"
@@ -502,6 +505,7 @@
       "updating": "正在根据你的要求改图…",
       "updateError": "改图失败，请稍后重试。",
       "bootstrapError": "搭建工作流失败，请稍后重试。",
+      "sendInterrupted": "消息发送前切换了画布，草稿已保留。",
       "notImplemented": "未实现",
       "send": "发送",
       "running": "设计团长正在执行…",
@@ -512,7 +516,6 @@
       "removeAttachment": "移除参考素材",
       "attachHint": "支持图片、视频、音频。最多 5 张图、1 个视频、1 段音频。",
       "limitImages": "最多只能附 5 张参考图。",
-      "multipleMentions": "暂不支持在一条消息中 @ 多个节点，请每次只引用一个节点。",
       "limitVideo": "最多只能附 1 个参考视频。",
       "limitAudio": "最多只能附 1 段参考音频。",
       "tooLarge": "文件超过 6MB，请改用更小的文件，或从本机路径添加。",
@@ -523,9 +526,12 @@
       "controlLabel": "执行控制",
       "execute": "执行",
       "continue": "继续",
+      "musicDisabled": "音乐生成已关闭。请在设置中启用音乐生成后重试。",
+      "musicFallback": "音乐生成失败（{{reason}}），已使用静音音轨。",
       "retryFailed": "重试失败节点",
       "running": "执行中…",
       "moreActions": "更多执行动作",
+      "referenceConflict": "其他会话已更改上传的素材。请复制未保存的修改，然后重新加载画布以继续保存。",
       "restart": "重跑工作流",
       "cancel": "取消"
     },
@@ -2513,7 +2519,9 @@
         "humanAgentNotEnabled": "团队未启用人类成员，无法使用 $ 指定成员。联系 AI 成员请使用 @成员名。",
         "noTeamBackend": "团队后端尚未就绪，请稍后再试",
         "agentUnavailable": "目标成员不可用，请检查成员名称",
-        "sendFailed": "消息发送失败，请稍后再试"
+        "sendFailed": "消息发送失败，请稍后再试",
+        "modelSwitchBusy": "团队有成员正在执行，暂不能切换模型，请等团队停下后重新发送",
+        "modelSwitchFailed": "切换模型失败，团队未做改动，请先暂停团队，再重新发送"
       }
     }
   },
@@ -2962,6 +2970,7 @@
     "placeholderCompacting": "压缩进行中，暂时无法发送消息",
     "modelNotConfigured": "还没有配置可用的模型。请在「设置 → 模型」里配置一个模型，或登录获取限时免费模型。",
     "modelOutputLimit": "模型输出达到单次上限，回答未能完成。请在「设置 → 模型」中检查并适当调大该模型的「单次最大输出」，然后重试。",
+    "sseOutboundOverflow": "回复内容推送过快，当前显示可能不完整。请刷新页面查看已保存的完整结果。",
     "modelApiKeyRejected": "模型服务商拒绝了 API Key。请在「设置 → 模型」中检查密钥后重试。",
     "modelNameAmbiguousHint": "模型目录中存在多条同名配置，无法确定要使用哪一条。聊天会话：在模型选择器中重新选择具体模型即可恢复；定时任务：请编辑该任务并重新选择模型，或删除后重新创建（在执行会话里换模型不会更新任务配置）。",
     "sessionArchived": "该会话已归档，无法继续对话。请恢复会话或新建会话。",
@@ -3348,6 +3357,9 @@
       "compactDoneWithoutStats": "✓ 上下文已压缩",
       "compactIncomplete": "压缩未完成，请稍后再试。",
       "compactFailed": "压缩失败：网络异常或请求超时。",
+      "compactFailedDetail": "压缩失败：{{reason}}",
+      "compactForbidden": "不支持当前操作",
+      "compactLost": "压缩任务已丢失，请重试。",
       "planTeamUnsupported": "计划模式仅对单 agent 开放，集群会话不支持。",
       "goalNone": "当前会话没有持续目标。",
       "goalCurrent": "当前目标（{{status}}）：{{objective}}",
@@ -3441,6 +3453,10 @@
     "pending": "待处理",
     "completed": "已完成",
     "cancelled": "已取消"
+  },
+  "moaModel": {
+    "toggleLabel": "MoA",
+    "busyHint": "对话进行中，暂不可切换 MoA"
   },
   "plan": {
     "toolbarTag": "计划",

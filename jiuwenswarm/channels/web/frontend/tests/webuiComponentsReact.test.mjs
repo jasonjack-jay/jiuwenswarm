@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { after } from 'node:test';
 import { JSDOM, VirtualConsole } from 'jsdom';
+import postcss from 'postcss';
 import { readFileSync } from 'node:fs';
 
 // Install the browser before ReactDOM and the library inspect browser capabilities.
@@ -5795,6 +5796,160 @@ test('translucent preset uses theme bases, concrete colors and only applies with
   assert.match(buildAppearanceCss({ surface: 'translucent' }, bases), /rgba\(245, 247, 249, 0\.361\)/, 'default opacity 0.86');
 });
 
+test('sidebar tokens are used as given over the translucent preset and an assistant bubble color adds its layout', () => {
+  const { buildAppearanceCss, readSurfaceBases } = appearanceModule;
+  const bases = readSurfaceBases(() => '');
+  const tokens = {
+    '--color-sidebar-surface': '#f6e0be',
+    '--color-surface-floating': 'rgba(246, 224, 190, 0.95)',
+    '--color-sidebar-action-hover': '#ecd3a8',
+    '--color-chat-message-text': '#3b2a14',
+  };
+  const [accentRule, translucentRule] = buildAppearanceCss({ surface: 'translucent', surfaceOpacity: 0.5, tokens }, bases).split('\n');
+  // Without a background the tokens apply on the accent root as they are.
+  assert.match(accentRule, /--color-sidebar-surface:#f6e0be/);
+  assert.match(accentRule, /--color-chat-message-text:#3b2a14/);
+  // With a background the surfaces the package set win over the derived ones; the others keep the preset.
+  assert.match(translucentRule, /--color-sidebar-surface:#f6e0be/);
+  assert.match(translucentRule, /--color-surface-floating:rgba\(246, 224, 190, 0\.95\)/);
+  assert.match(translucentRule, /--color-settings-nav-surface:rgba\(247, 248, 248, 0\.35\)/);
+  assert.doesNotMatch(translucentRule, /--color-sidebar-action-hover|--color-chat-message-text/, 'non-surface tokens stay on the accent rule');
+  assert.doesNotMatch(accentRule, /--chat-bubble-assistant-padding/, 'no assistant bubble without its color');
+  const bubble = buildAppearanceCss({ tokens: { '--color-chat-bubble-assistant': 'rgba(255, 255, 255, 0.6)' } }, bases);
+  assert.match(bubble, /--color-chat-bubble-assistant:rgba\(255, 255, 255, 0\.6\);--chat-bubble-assistant-padding:16px 20px;--chat-bubble-assistant-radius:0 24px 24px 24px/);
+});
+
+test('the default theme keeps the original chat look: one declaration per new variable, no assistant bubble', () => {
+  const lightTheme = readFileSync(new URL('../src/styles/themes/default/light.css', import.meta.url), 'utf8');
+  const expected = {
+    '--color-chat-bubble-user': '#f3f3f3',
+    '--color-chat-bubble-assistant': 'transparent',
+    '--color-chat-message-text': 'var(--color-text-primary)',
+    '--color-chat-message-meta': 'var(--color-text-meta)',
+    '--color-conversation-active-hover-surface': 'var(--color-sidebar-action-hover)',
+  };
+  for (const [name, value] of Object.entries(expected)) {
+    // A second declaration later in the block would win and change the default look.
+    const values = [...lightTheme.matchAll(new RegExp(`^\\s*${name}:\\s*([^;]+);`, 'gm'))].map((match) => match[1].trim());
+    assert.deepEqual(values, [value], name);
+  }
+});
+
+test('RSI and reverse-engineering surfaces follow a translucent theme and keep their default look', () => {
+  const { buildAppearanceCss, readSurfaceBases } = appearanceModule;
+  const read = (path) => postcss.parse(readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8'));
+  const variables = (sheet) => {
+    const found = new Map();
+    sheet.walkDecls(/^--/, (declaration) => { found.set(declaration.prop, declaration.value); });
+    return found;
+  };
+  const light = variables(read('styles/themes/default/light.css'));
+  const tokens = {
+    '--color-sidebar-surface': '#f6e0be',
+    '--color-sidebar-action-hover': '#ecd0a0',
+    '--color-conversation-active-surface': '#ebca92',
+    '--color-conversation-active-hover-surface': '#e2bc7c',
+  };
+  const themeOf = (appearance) => new Map([...light, ...variables(postcss.parse(
+    buildAppearanceCss({ surface: 'translucent', surfaceOpacity: 0.8, ...appearance }, readSurfaceBases((name) => light.get(name) ?? '')),
+  ))]);
+  const [translucent, colored] = [themeOf({}), themeOf({ tokens })];
+  const resolve = (values, value) => {
+    const name = /^var\((--[\w-]+)\)$/.exec(value ?? '')?.[1];
+    return name ? resolve(values, values.get(name)) : value;
+  };
+  const alpha = (value) => {
+    if (value === 'transparent') return 0;
+    if (/^#[0-9a-f]{6}$/i.test(value ?? '')) return 1;
+    const channel = /^rgba\(\d+, \d+, \d+, ([\d.]+)\)$/.exec(value ?? '')?.[1];
+    assert.ok(channel, `readable color: ${value}`);
+    return Number(channel);
+  };
+  // Top-level rules that name the selector, alone or in a list; the last declaration wins.
+  const rulesOf = (sheet, selector) => sheet.nodes.filter((node) => node.type === 'rule' && node.selectors.includes(selector));
+  const declared = (sheet, selector, pattern = /^background(-color)?$/) => rulesOf(sheet, selector)
+    .flatMap((rule) => rule.nodes.filter((node) => node.type === 'decl' && pattern.test(node.prop))).at(-1)?.value;
+
+  const rsi = read('features/rsi/styles/rsi.css');
+  const rea = read('features/reaSetup/reaSetup.css');
+  const popover = ['#ffffff', 0.95, 1];
+  const card = ['#ffffff', 0.3, 0.9];
+  const workspace = ['#ffffff', 0.3, 0.7];
+  // selector: [default color, lowest and highest opacity over a theme background]
+  const surfaces = [
+    [rsi, {
+      '.rsi-page': workspace,
+      '.rsi-page--intro': workspace,
+      '.rsi-intro': ['#ffffff', 0, 0],
+      '.rsi-canvas-area': ['#ffffff', 0, 0],
+      '.rsi-intro__feature': card,
+      '.rsi-detail__actions .rsi-btn--ghost': card,
+      '.rsi-rail': ['#f5f5f5', 0.3, 0.7],
+      '.rsi-rail.is-floating': ['#f5f5f5', 0.9, 1],
+      '.rsi-node': popover,
+      '.rsi-node__toggle': popover,
+      '.rsi-zoom': popover,
+      '.rsi-create-dialog__inner': popover,
+      'dialog.rsi-config-dialog.rsi-create-drawer .ui-dropdown-menu.ui-select__panel': popover,
+      '.rsi-fullscreen-canvas': ['#ffffff', 1, 1],
+      '.rsi-artifact-dialog__panel': popover,
+      '.rsi-artifact-dialog__body': popover,
+      '.rsi-confirm': popover,
+    }],
+    [rea, {
+      '.rea-page': workspace,
+      '.rea-component-card': card,
+      '.rea-guide-card': card,
+      '.rea-button--outline': card,
+      '.rea-config-field input': card,
+      '.rea-config-field textarea': card,
+      '.rea-config-path-button': card,
+      '.rea-decision-modal': popover,
+      '.rea-details-modal': popover,
+      '.rea-config-modal': popover,
+      '.rea-explanation-modal': popover,
+    }],
+  ];
+  for (const [sheet, rules] of surfaces) {
+    for (const [selector, [original, lowest, highest]] of Object.entries(rules)) {
+      const value = declared(sheet, selector);
+      assert.match(value ?? '', /^var\(--color-/, `${selector} reads a shared surface`);
+      assert.equal(resolve(light, value), original, `${selector} default color`);
+      const opacity = alpha(resolve(translucent, value));
+      assert.ok(opacity >= lowest && opacity <= highest, `${selector} opacity ${opacity} in a translucent theme`);
+    }
+    sheet.walkDecls((declaration) => {
+      assert.doesNotMatch(declaration.value, /color-mix\(/, `Chrome 107 has no color-mix(): ${declaration.prop}`);
+    });
+  }
+
+  // The experiment rail takes the colors a theme gives the sidebar, the selected row under the pointer included.
+  const rail = {
+    '.rsi-rail': ['#f5f5f5', '--color-sidebar-surface'],
+    '.rsi-rail__item:hover': ['#e6e6e6', '--color-sidebar-action-hover'],
+    '.rsi-rail__item--active': ['#e6e6e6', '--color-conversation-active-surface'],
+    '.rsi-rail__item--active:hover': ['#e6e6e6', '--color-conversation-active-hover-surface'],
+  };
+  for (const [selector, [original, token]] of Object.entries(rail)) {
+    assert.equal(resolve(light, declared(rsi, selector)), original, `${selector} default color`);
+    assert.equal(resolve(colored, declared(rsi, selector)), tokens[token], `${selector} theme color`);
+  }
+  const [hover, activeHover] = ['.rsi-rail__item:hover', '.rsi-rail__item--active:hover'].map((selector) => rsi.index(rulesOf(rsi, selector)[0]));
+  assert.ok(activeHover > hover, 'equal specificity: the selected row has to come after the plain hover');
+  const frosted = declared(rsi, '.rsi-rail.is-floating', /^backdrop-filter$/);
+  assert.equal(resolve(light, frosted), 'none');
+  assert.match(resolve(translucent, frosted) ?? '', /^blur\(/);
+
+  // Groups tint the panel surface. The last layer is the color, so only `background` accepts the variable.
+  const layers = postcss.list.comma(variables(rea).get('--rea-group-surface'));
+  assert.equal(layers.at(-1), 'var(--color-surface-panel)');
+  assert.equal(resolve(light, layers.at(-1)), '#ffffff');
+  assert.ok(alpha(resolve(translucent, layers.at(-1))) < 0.9, 'groups stay translucent');
+  for (const selector of ['.rea-group', '.rea-progress-card', '.rea-prompt-chip']) {
+    assert.equal(declared(rea, selector, /^background$/), 'var(--rea-group-surface)', selector);
+  }
+});
+
 test('WebUIAppearanceHost writes the contribution layer and removes it on revoke and unmount', async () => {
   const transport = createMockTransport();
   const runtime = createWebUIRuntime({ transport, catalog: componentCatalog });
@@ -5933,7 +6088,7 @@ const startupHint = (hint, appearance = null) => (typeof hint === 'string' ? { s
 
 function splashSetup({
   answers = {}, providers = providerList(), hint = 'candidates', launch = splashLaunch(), preferred, connected,
-  appearance = false, prepareLocal,
+  appearance = false, prepareLocal, localLook,
 } = {}) {
   const transport = splashTransport(answers, { connected });
   const runtime = createWebUIRuntime({ transport, catalog: componentCatalog });
@@ -5942,7 +6097,7 @@ function splashSetup({
   const requests = [];
   const preparation = appearance ? appearanceModule.createAppearancePreparation({ runtime, timers }) : undefined;
   const controller = splashModule.createSplashController({
-    runtime, launch, timers, reducedMotion: () => false, appearance: preparation, prepareLocal,
+    runtime, launch, timers, reducedMotion: () => false, appearance: preparation, prepareLocal, localLook,
     preferredProvider: typeof preferred === 'function' ? preferred : preferred === undefined ? undefined : () => preferred,
     hint: async () => startupHint(hint),
     requestProviders: async () => { requests.push('providers'); return providers; },
@@ -6215,7 +6370,7 @@ test('WebUISplashGate holds the workspace and entry until the queue ends and ski
       createElement(WebUISplashGate, { launch, hint: async () => startupHint('candidates'),
         requestProviders: async () => providerList(['pkg.theme', true, 9500]) },
         createElement(WebUIEntryHost, null, createElement('main', { 'data-testid': 'workspace' }, 'Workspace'))))));
-    assert.equal(document.getElementById('workswarm-neutral'), null, 'the gate takes over the first-paint layer');
+    assert.equal(document.getElementById('workswarm-neutral'), neutral, 'keep the first paint while deciding');
     assert.equal(overlay().dataset.look, 'neutral');
     assert.equal(rootElement.hasAttribute('inert'), true);
     assert.ok(!rootElement.contains(overlay()), 'the splash layer lives outside the inert root');
@@ -6228,8 +6383,10 @@ test('WebUISplashGate holds the workspace and entry until the queue ends and ski
     const frame = overlay().querySelector('[data-testid="webui-media-surface-frame"]');
     assert.ok(frame, 'the splash surface plays inside the overlay');
     assert.equal(frame.getAttribute('allow'), 'autoplay', 'a splash may play its sound');
+    assert.equal(document.getElementById('workswarm-neutral'), neutral, 'playing alone is not a visible frame');
     const token = surfaceToken(frame);
     await postSurface(frame.contentWindow, surfaceMessage(token, 'ready'));
+    assert.equal(document.getElementById('workswarm-neutral'), null, 'a visible surface takes over the first paint');
     assert.ok(overlay().querySelector('[data-testid="webui-splash-skip"]'));
     assert.match(overlay().querySelector('[data-testid="webui-splash-skip-label"]').textContent, /空格|Space/);
 
@@ -6690,6 +6847,35 @@ test('the welcome suffix follows the work mode, then the default, then the host'
   assert.equal(localizedText({ zh: '中文', en: 'English' }, 'ZH-tw'), '中文');
 });
 
+test('desktop appearance reuses Gateway images while waiting for the workspace, never during entry', async () => {
+  await withBrandRecords(async () => {
+    const key = splashModule.APPEARANCE_IDENTITY_KEY;
+    const identity = {
+      logo: '/extension-assets/pkg.logo/g0/logo.svg',
+      favicon: '/extension-assets/pkg.logo/g0/icon.png',
+    };
+    window.localStorage.setItem(key, JSON.stringify(identity));
+    const transport = splashTransport({}, { connected: false });
+    const runtime = createWebUIRuntime({ transport, catalog: componentCatalog });
+    runtime.start();
+    try {
+      for (const [localOnly, covered] of [
+        [true, false],
+        [false, true],
+        [false, false],
+      ]) {
+        window.jiuwenDesktop = { startup: () => ({ covered }) };
+        const preparation = appearanceModule.createAppearancePreparation({ runtime, localOnly });
+        assert.deepEqual(preparation.getIdentity(), localOnly || covered ? null : identity);
+        preparation.dispose();
+      }
+    } finally {
+      delete window.jiuwenDesktop;
+      runtime.dispose();
+    }
+  });
+});
+
 test('appearance preparation holds snapshots until the providers answer and keeps the identity record', async () => {
   await withBrandRecords(async () => {
     window.localStorage.setItem(splashModule.APPEARANCE_IDENTITY_KEY,
@@ -7119,6 +7305,103 @@ test('home-page brand spots show host defaults without an appearance', async () 
   });
 });
 
+test('a page mascot replaces the bee image node but keeps its own node during hover', async () => {
+  const view = await renderBrandSpots(splashTransport({}));
+  const banner = () => view.query('chat-panel-welcome-banner');
+  const src = '/extension-assets/pkg.theme/g2/idle.png';
+  const hoverSrc = '/extension-assets/pkg.theme/g2/fly.webp';
+  try {
+    const bee = banner();
+    assert.equal(bee.dataset.variant, 'default');
+    await act(async () => view.runtime.setLocalAppearance('view', 'pkg.theme', 0, {
+      mascot: { src, hoverSrc, hoverMs: 600 },
+    }));
+    const mascot = banner();
+    assert.equal(mascot.getAttribute('src'), src);
+    assert.equal(bee.isConnected, false, 'the previous bitmap must not survive while the new image loads');
+    await act(async () => mascot.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })));
+    assert.equal(banner(), mascot);
+    assert.equal(mascot.getAttribute('src'), hoverSrc);
+  } finally {
+    await view.unmount();
+  }
+});
+
+async function loadEntryStill(image, decode = async () => {}) {
+  image.decode = decode;
+  await act(async () => image.dispatchEvent(new window.Event('load')));
+}
+
+test('entry playback waits for its own decoded still and ignores results from previous modes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const view = await renderBrandSpots(splashTransport({}));
+  const banner = () => view.query('chat-panel-welcome-banner');
+  const still = () => view.query('chat-panel-welcome-banner-still');
+  const play = (mode) => {
+    const base = '/extension-assets/pkg.theme/g2/' + mode;
+    const mascot = { src: base + '.png', hoverSrc: base + '.gif', hoverMs: 500, playOn: 'enter' };
+    return act(async () => view.runtime.setLocalAppearance('view', 'pkg.theme', 0, { mascot }));
+  };
+  try {
+    await play('work');
+    const previous = still();
+    const stale = Promise.withResolvers();
+    await loadEntryStill(previous, () => stale.promise);
+    assert.ok(!banner(), 'a looping GIF must not start before the still is decoded');
+
+    await play('code');
+    assert.equal(previous.isConnected, false);
+    const next = still();
+    assert.equal(next.getAttribute('src'), '/extension-assets/pkg.theme/g2/code.png');
+    const decode = Promise.withResolvers();
+    await loadEntryStill(next, () => decode.promise);
+    await act(async () => stale.reject(new Error('Retired image')));
+    await act(async () => t.mock.timers.tick(1000));
+    assert.ok(!banner());
+    assert.ok(still() === next);
+    await act(async () => decode.resolve());
+
+    const animation = banner();
+    assert.equal(animation.getAttribute('src'), '/extension-assets/pkg.theme/g2/code.gif');
+    assert.equal(next.style.visibility, 'hidden');
+    await act(async () => t.mock.timers.tick(1000));
+    assert.ok(banner() === animation, 'network time is not playback time');
+    await act(async () => animation.dispatchEvent(new window.Event('load')));
+    await act(async () => t.mock.timers.tick(499));
+    assert.ok(banner() === animation);
+    await act(async () => t.mock.timers.tick(1));
+    assert.ok(banner() === next);
+    assert.equal(next.style.visibility, '');
+    assert.equal(animation.isConnected, false);
+    assert.equal(animation.getAttribute('src'), '/extension-assets/pkg.theme/g2/code.gif');
+  } finally {
+    await view.unmount();
+  }
+});
+
+test('a failed still, decode or animation restores the host mascot', async () => {
+  const view = await renderBrandSpots(splashTransport({}));
+  try {
+    for (const failure of ['still', 'decode', 'animation']) {
+      const src = '/extension-assets/pkg.theme/g2/' + failure + '.png';
+      const mascot = { src, hoverSrc: '/extension-assets/pkg.theme/g2/bird.webp', hoverMs: 500, playOn: 'enter' };
+      await act(async () => view.runtime.setLocalAppearance('view', 'pkg.theme', 0, { mascot }));
+      const still = view.query('chat-panel-welcome-banner-still');
+      if (failure === 'decode') {
+        await loadEntryStill(still, () => Promise.reject(new Error('Invalid image')));
+      } else {
+        if (failure === 'animation') await loadEntryStill(still);
+        const image = failure === 'still' ? still : view.query('chat-panel-welcome-banner');
+        await act(async () => image.dispatchEvent(new window.Event('error')));
+      }
+      assert.ok(!view.query('chat-panel-welcome-banner-still'));
+      assert.equal(view.query('chat-panel-welcome-banner').getAttribute('src'), '/assets/bee-static.png');
+    }
+  } finally {
+    await view.unmount();
+  }
+});
+
 test('page appearance parts preserve the Gateway boundary and reject invalid resources and selectors', () => {
   const src = '/extension-assets/pkg.theme/g2/idle.webp';
   const mascot = { src, hoverSrc: src, hoverMs: 30000, playOn: 'enter' };
@@ -7198,8 +7481,13 @@ test('a page package may leave out the brand name or the welcome text; entry pla
     );
     assert.equal(view.query('chat-panel-welcome-heading-brand'), null, 'an empty brand name is not shown');
     assert.equal(view.query('heading').textContent, 'Welcome');
-    assert.equal(view.query('chat-panel-welcome-banner').getAttribute('src'), hoverSrc);
+    const still = view.query('chat-panel-welcome-banner-still');
+    await loadEntryStill(still);
+    const animation = view.query('chat-panel-welcome-banner');
+    assert.equal(animation.getAttribute('src'), hoverSrc);
+    await act(async () => animation.dispatchEvent(new window.Event('load')));
     await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+    assert.equal(view.query('chat-panel-welcome-banner'), still);
     await act(async () => i18n.changeLanguage('zh'));
     assert.equal(view.query('heading').textContent, '欢迎');
     const img = view.query('chat-panel-welcome-banner');
@@ -8118,4 +8406,130 @@ test('switching sessions before tab mount or mounting a disabled secondary host 
     for (const id of ['s1', 's2', 's3', 's4', 's5']) clearConversationPluginPanelTabs(id);
     resetHostPanelSignals();
   }
+});
+
+// ── The look of this page: appearance and background before the workbench is first shown ──
+
+function pendingLook() {
+  let resolve;
+  const finishes = [];
+  return {
+    ready: new Promise((done) => {
+      resolve = done;
+    }),
+    resolve,
+    finish: () => finishes.push('finish'),
+    finishes,
+  };
+}
+
+test('the gate holds the workbench for the look of the page no longer than the appearance deadline', async () => {
+  const look = pendingLook();
+  const app = splashSetup({ launch: splashLaunch(true), hint: 'none', localLook: look });
+  const done = app.controller.start();
+  await settle();
+  assert.equal(app.controller.getState().phase, 'deciding');
+  await app.timers.advance(splashModule.SPLASH_TIMEOUTS.appearance - 1);
+  assert.equal(app.controller.getState().phase, 'deciding', 'the workbench does not show with the host look');
+  await app.timers.advance(1);
+  await done;
+  assert.equal(app.controller.getState().phase, 'open', 'the deadline ends the wait');
+  assert.deepEqual(look.finishes, ['finish'], 'the look is released with the deadline');
+  app.controller.dispose();
+  app.runtime.dispose();
+});
+
+test('a look that is ready before the deadline opens the workbench as soon as it is ready', async () => {
+  const look = pendingLook();
+  const app = splashSetup({ launch: splashLaunch(true), hint: 'none', localLook: look });
+  const done = app.controller.start();
+  await settle();
+  assert.equal(app.controller.getState().phase, 'deciding');
+  look.resolve();
+  await done;
+  assert.equal(app.controller.getState().phase, 'open');
+  assert.deepEqual(look.finishes, [], 'a ready look is not released by the deadline');
+  app.controller.dispose();
+  app.runtime.dispose();
+});
+
+test('a WebUI intro plays while the look is prepared, and the workbench opens when both have ended', async () => {
+  const look = pendingLook();
+  const local = {
+    packageId: 'pkg.intro',
+    skippable: true,
+    maxDurationMs: 1000,
+    localView: { id: 'intro', instanceKey: 'intro' },
+  };
+  const app = splashSetup({ hint: 'none', localLook: look, prepareLocal: async () => local });
+  const done = app.controller.start();
+  await settle();
+  app.controller.localFrame('image');
+  await settle();
+  assert.equal(app.controller.getState().phase, 'playing');
+  look.resolve();
+  await settle();
+  assert.equal(app.controller.getState().phase, 'playing', 'a ready look does not cut the intro short');
+  app.controller.skip();
+  await done;
+  assert.equal(app.controller.getState().phase, 'open');
+  assert.deepEqual(look.finishes, []);
+  app.controller.dispose();
+  app.runtime.dispose();
+});
+
+test('a WebUI intro that ends first leaves the workbench covered until the look is ready', async () => {
+  const look = pendingLook();
+  const local = {
+    packageId: 'pkg.intro', skippable: true, maxDurationMs: 1000, localView: { id: 'intro', instanceKey: 'intro' },
+  };
+  const app = splashSetup({ hint: 'none', localLook: look, prepareLocal: async () => local });
+  const done = app.controller.start();
+  await settle();
+  app.controller.localFrame('image');
+  await settle();
+  app.controller.skip();
+  await settle();
+  assert.equal(app.controller.getState().phase, 'preparing', 'the intro is over, the look is not');
+  await app.timers.advance(splashModule.SPLASH_TIMEOUTS.appearance);
+  await done;
+  assert.equal(app.controller.getState().phase, 'open');
+  assert.deepEqual(look.finishes, ['finish']);
+  app.controller.dispose(); app.runtime.dispose();
+});
+
+test('without a Gateway connection in time the workbench still waits for the look, within the same deadline', async () => {
+  const look = pendingLook();
+  const app = splashSetup({
+    launch: splashLaunch(), hint: 'candidates', connected: false, localLook: look, prepareLocal: async () => null,
+  });
+  const done = app.controller.start();
+  await settle();
+  await app.timers.advance(splashModule.SPLASH_TIMEOUTS.connectHinted);
+  await done;
+  assert.equal(app.controller.getState().phase, 'open');
+  assert.deepEqual(look.finishes, ['finish'], 'the look wait had already ended with the appearance deadline');
+  app.controller.dispose(); app.runtime.dispose();
+});
+
+test('a Gateway splash plays in the time the look needs', async () => {
+  const look = pendingLook();
+  const app = splashSetup({
+    launch: splashLaunch(),
+    hint: 'candidates',
+    localLook: look,
+    prepareLocal: async () => null,
+    providers: providerList(['pkg.a']),
+    answers: { 'pkg.a': 'skip' },
+  });
+  const done = app.controller.start();
+  await settle();
+  assert.notEqual(app.controller.getState().phase, 'open', 'the splash plays while the look is prepared');
+  look.resolve();
+  await done;
+  assert.equal(app.controller.getState().phase, 'open');
+  assert.deepEqual(app.readies(), ['pkg.a'], 'the Gateway splash still plays once');
+  assert.deepEqual(look.finishes, []);
+  app.controller.dispose();
+  app.runtime.dispose();
 });
