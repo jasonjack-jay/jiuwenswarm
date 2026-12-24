@@ -62,6 +62,7 @@ from jiuwenswarm.runtime.session.model import (
     ExecutionCancelCause,
     ExecutionLifecycleContext,
     NoControlTargetError,
+    PermissionCardExpiredError,
     SessionExecutionSnapshot,
     SessionExecutionState,
     SessionLifecycleContext,
@@ -521,6 +522,10 @@ class AgentRuntime:
         ] = {}
         self._session_run_end_tasks: dict[str, tuple[int, asyncio.Task[None]]] = {}
         self._session_runtime_locks: dict[str, asyncio.Lock] = {}
+        # Team pause close-outs parked by this Runtime but not published yet
+        # (for example because the execution drain timed out). A later pause
+        # retry may publish the close-out for the same session generation once.
+        self._pending_team_pause_closeouts: dict[str, int | None] = {}
         self._team_recovery_consumers: set[asyncio.Task] = set()
         self._retiring_team_cards: dict[tuple[str, int, str], tuple[str, AgentRequest | None]] = {}
         self._team_card_notifications: set[asyncio.Task] = set()
@@ -677,9 +682,18 @@ class AgentRuntime:
         return False
 
     async def _mark_pending_interaction(self, event: RuntimeEvent) -> None:
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        if event.event_type == "chat.ask_user_question_expired":
+            source = payload.get("source")
+            control_id = payload.get("request_id")
+            if not event.session_id or source not in ("subagent_skill_load", "subagent_tool_permission"):
+                return
+            if isinstance(control_id, str) and control_id.startswith(f"{source}_"):
+                self._session_coordinator.answered_interaction(event.session_id, control_id)
+                await self._clear_pending_interaction(event.session_id, control_id)
+            return
         if event.event_type not in USER_INTERACTION_EVENTS:
             return
-        payload = event.payload if isinstance(event.payload, dict) else {}
         await self._mark_pending_interaction_id(
             event.session_id or "default",
             str(payload.get("request_id") or ""),
@@ -1602,6 +1616,7 @@ class AgentRuntime:
         stopped_at = self._ask_user_stop_timestamp(request, intent, is_team_request)
         team_stopped = False
         team_paused = False
+        local_pause_transition = False
         lifecycle_pause_result = None
         target_request_id = str(params.get("target_request_id") or "").strip()
         # Web cron and application Runs fence a specific execution. Other transports
@@ -1781,6 +1796,11 @@ class AgentRuntime:
                     team_pause_hold = False
                     raise
                 team_paused = lifecycle_pause_result.work_stopped
+                local_pause_transition = lifecycle_pause_result.outcome == "parked"
+                if local_pause_transition and request.session_id:
+                    self._pending_team_pause_closeouts[request.session_id] = (
+                        snapshot.generation if snapshot is not None else None
+                    )
             elif intent in {"cancel", "stop"}:
                 team_stopped = await self._team_lifecycle().stop_session(
                     context,
@@ -1886,6 +1906,15 @@ class AgentRuntime:
                         adapter_pause_result,
                     )
                     team_paused = merged_pause.work_stopped
+                    if (
+                        adapter_pause_result is not None
+                        and adapter_pause_result.outcome == "parked"
+                    ):
+                        local_pause_transition = True
+                        if request.session_id:
+                            self._pending_team_pause_closeouts[request.session_id] = (
+                                snapshot.generation if snapshot is not None else None
+                            )
                     if isinstance(response.payload, dict):
                         if merged_pause.resumable:
                             merged_message = "团队已暂停"
@@ -1977,10 +2006,28 @@ class AgentRuntime:
                 )
             ):
                 await self._clear_pending_interaction(request.session_id or "default")
-            if team_paused and cancellation_drained:
-                await self._publish_team_pause_completed(
+            pause_generation = snapshot.generation if snapshot is not None else None
+            pending_closeout = (
+                request.session_id is not None
+                and request.session_id in self._pending_team_pause_closeouts
+                and self._pending_team_pause_closeouts[request.session_id] == pause_generation
+            )
+            if cancellation_drained and pending_closeout and team_paused:
+                # Claim the close-out before awaiting so concurrent retries
+                # cannot publish duplicate frames.
+                self._pending_team_pause_closeouts.pop(request.session_id, None)
+                published = await self._publish_team_pause_completed(
                     request,
-                    generation=snapshot.generation if snapshot is not None else None,
+                    generation=pause_generation,
+                )
+                if not published and request.session_id not in self._pending_team_pause_closeouts:
+                    self._pending_team_pause_closeouts[request.session_id] = pause_generation
+            elif team_paused and cancellation_drained:
+                logger.info(
+                    "[Runtime] Skipped Team pause completion without local pause transition: "
+                    "session_id=%s generation=%s",
+                    request.session_id,
+                    pause_generation,
                 )
             stop_confirmed = team_stopped or team_paused or executions_cancelled or (
                 response.ok and isinstance(response.payload, dict) and response.payload.get("success") is True
@@ -2031,8 +2078,16 @@ class AgentRuntime:
         request: AgentRequest,
         *,
         generation: int | None,
-    ) -> None:
-        """Publish pause completion after business streams exit, retaining observers."""
+    ) -> bool:
+        """Publish pause completion after business streams exit, retaining observers.
+
+        Only the runtime that actually parked the Team transition may publish
+        the close-out. The caller tracks the pending close-out per session
+        generation so an owner retry can publish after a timed-out drain, while
+        a repeated pause after publication or a fanned-out pause reaching
+        another Pod still returns an idempotent success without duplicate
+        paused-member or terminal frames.
+        """
         current = self._session_coordinator.snapshot_session(request.session_id)
         current_generation = current.generation if current is not None else None
         if (
@@ -2046,7 +2101,7 @@ class AgentRuntime:
                 generation,
                 current_generation,
             )
-            return
+            return False
 
         # Business waiters have exited, and the Gateway may close observers
         # independently. The lifecycle adapter publishes outside those streams.
@@ -2062,6 +2117,8 @@ class AgentRuntime:
                 request.session_id,
                 exc,
             )
+            return False
+        return True
 
     async def _drain_team_pause_executions(
         self,
@@ -2838,6 +2895,10 @@ class AgentRuntime:
                 _agent_execution=_agent_execution,
             )) as events:
                 async for event in events:
+                    if event.event_type == "chat.ask_user_question" and request.channel_id == "web":
+                        from jiuwenswarm.server.web_approval import remember_for_stream
+
+                        await remember_for_stream(request, event.payload, self._session_coordinator)
                     yield event
 
     async def _stream_under_tenant(
@@ -2890,9 +2951,19 @@ class AgentRuntime:
                 raise RuntimeStateError("session is closing or closed")
         await self._restore_chat_send_equipment(request)
         work_kind = self.session_work_kind(request, background=background)
-        if (
-            work_kind is SessionWorkKind.CONTROL_INPUT
-            and self._defer_stale_ask_user_to_chat(request)
+        cold_approval = False
+        if (work_kind is SessionWorkKind.CONTROL_INPUT and request.channel_id == "web"
+                and request.params.get("source") == "permission_interrupt"):
+            from jiuwenswarm.server.web_approval import claim
+
+            control_ids = self._control_ids(request)
+            live = self._has_control_target(request.session_id, control_ids)
+            local = None
+            if live:
+                local = self._session_coordinator.local_web_approval(request.session_id, control_ids[0])
+            cold_approval = await asyncio.to_thread(claim, request, live=live, local=local)
+        if work_kind is SessionWorkKind.CONTROL_INPUT and (
+            cold_approval or self._defer_stale_ask_user_to_chat(request)
         ):
             work_kind = (
                 SessionWorkKind.CHAT_STREAM
@@ -3028,6 +3099,17 @@ class AgentRuntime:
                             background=background,
                         ),
                     )
+                    from jiuwenswarm.agents.harness.team import get_team_manager
+
+                    team_manager = get_team_manager(request.channel_id)
+
+                    def team_work_active(session_id: str, generation: int) -> bool:
+                        return (
+                            team_manager.is_round_active(session_id)
+                            or team_manager.has_stream_task(
+                                session_id, generation=generation,
+                            )
+                        )
 
                     async def team_operation(
                         context: TeamExecutionContext,
@@ -3076,6 +3158,7 @@ class AgentRuntime:
                         ),
                         channel_id=request.channel_id or "default",
                         permission_delivery=team_permission_delivery(request),
+                        team_work_active=team_work_active,
                     )
                 else:
                     def operation() -> AsyncIterator[RuntimeEvent]:
@@ -3508,6 +3591,8 @@ class AgentRuntime:
                 raise end_error
         if cancellation is not None:
             raise cancellation
+        if isinstance(error, PermissionCardExpiredError):
+            raise error
         if error is not None:
             yield RuntimeEvent.error(
                 request_id=request.request_id,
