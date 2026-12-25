@@ -37,9 +37,19 @@ const FRONTEND_HOST = '127.0.0.1';
 // Port-group layout mirrors jiuwenswarm.instance_manager.config.BASE_PORTS:
 // one instance index occupies all five ports (+ index * 1000).
 const BASE_PORTS = { agentServer: 18092, gatewayApi: 19000, gatewayInternal: 19001, frontend: 5173, officeTls: 5443 };
-// Aligned with desktop_app.STARTUP_TIMEOUT_SECONDS: gateway binds the API port only
-// after its ~60s agent-connect budget, so this must stay above that.
-const STARTUP_TIMEOUT_MS = 120_000;
+// Electron-side startup budget. Gateway binds the API port only after its
+// ~60s agent-connect budget, and cold starts on machines with real-time
+// antivirus scanning have been measured at 47-277s end to end, so the default
+// is 300s and can be overridden with WORKSWARM_STARTUP_TIMEOUT_MS.
+// desktop_app.py keeps its own STARTUP_TIMEOUT_SECONDS (120s) for the Python
+// desktop path; the two budgets are intentionally no longer equal.
+function envPositiveIntMs(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
+}
+const STARTUP_TIMEOUT_MS = envPositiveIntMs('WORKSWARM_STARTUP_TIMEOUT_MS', 300_000);
 const isFrontendOnly = process.env.JIUWENSWARM_ELECTRON_FRONTEND_ONLY === '1' || (() => {
   try { return fsSync.existsSync(path.join(__dirname, '.frontend-only')); } catch { return false; }
 })();
@@ -461,7 +471,41 @@ async function waitForHttp(host, port, child, timeoutMs = STARTUP_TIMEOUT_MS) {
   }
 }
 
-function runToExit(command, args, { cwd } = {}) {
+async function waitForAgentReady(host, port, child, timeoutMs = STARTUP_TIMEOUT_MS) {
+  // Gateway listening is not the same as the Runtime being able to execute:
+  // connection.status reports agent_ready only after AGENT_READY is reached.
+  const deadline = Date.now() + timeoutMs;
+  const url = `http://${host}:${port}/api/v1/connection/status`;
+  for (;;) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error(`Service for ${url} exited with code ${child.exitCode ?? `signal ${child.signalCode}`}`);
+    }
+    // Bound the request itself by the remaining budget: a gateway that accepts
+    // the connection but never answers would otherwise hold the loop past the
+    // deadline, since the deadline is only re-checked between iterations.
+    const remaining = Math.max(1, deadline - Date.now());
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    try {
+      const response = await net.fetch(url, { signal: controller.signal });
+      if (response.ok) {
+        const payload = await response.json();
+        const ready = payload?.data?.agent_ready ?? payload?.agent_ready;
+        if (payload?.ok !== false && ready === true) return;
+      }
+    } catch {
+      // Gateway may still be binding or closing connections; retry until deadline.
+    } finally {
+      clearTimeout(timer);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for agent readiness at ${url}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+}
+
+function runToExit(command, args, { cwd, timeoutMs = STARTUP_TIMEOUT_MS } = {}) {
   const name = 'workspace-prepare';
   return new Promise((resolve, reject) => {
     assertServiceStartAllowed();
@@ -482,8 +526,17 @@ function runToExit(command, args, { cwd } = {}) {
       shell: false,
     });
     serviceProcesses.set(name, child);
-    child.once('error', reject);
+    const timer = setTimeout(() => {
+      console.error(`[electron] workspace preparation timed out after ${timeoutMs}ms`);
+      // Kill the whole preparation process tree: on POSIX it runs in its own
+      // process group, and its children can hold workspace locks.
+      signalServiceTree(child, 'SIGKILL');
+      reject(new Error(`${command} workspace preparation timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.once('error', error => { clearTimeout(timer); reject(error); });
     child.once('exit', code => {
+      clearTimeout(timer);
       if (code === 0) resolve();
       else reject(new Error(`${command} workspace preparation exited with code ${code ?? 'signal'}`));
     });
@@ -878,6 +931,7 @@ async function startBackendServices({ ports, webProcess, webReady }) {
     await Promise.all([
       waitForTcp(BACKEND_HOST, ports.agentServer, agentProcess),
       waitForTcp(BACKEND_HOST, ports.gatewayApi, gatewayProcess),
+      waitForAgentReady(BACKEND_HOST, ports.gatewayApi, gatewayProcess),
       webReady,
     ]);
   } catch (error) {
@@ -3507,14 +3561,13 @@ async function createMainWindow() {
     await prepareRuntimeWorkspace();
     if (shuttingDown) return;
     const webStartup = await startWebService();
-    // The main page can load as soon as Web answers, independently of CDP and Gateway.
-    const frontend = webStartup.webReady.then(() => {
+    // Navigate only after the backend reports agent_ready: loading earlier
+    // leaves the page on default config and produces a 502 retry storm.
+    await startDesktopServices(webStartup);
+    if (!shuttingDown) {
       const baseUrl = `http://${FRONTEND_HOST}:${webStartup.ports.frontend}`;
-      return loadStartupFrontend(VITE_DEV_MODE ? baseUrl : desktopEntryUrl(baseUrl));
-    }, () => {
-      // startBackendServices owns Web readiness errors and service cleanup.
-    });
-    await Promise.all([frontend, startDesktopServices(webStartup)]);
+      await loadStartupFrontend(VITE_DEV_MODE ? baseUrl : desktopEntryUrl(baseUrl));
+    }
   }
 }
 

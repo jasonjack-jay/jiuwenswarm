@@ -332,6 +332,7 @@ from jiuwenswarm.agents.harness.common.cua_factory import build_cua_agent_config
 from jiuwenswarm.agents.harness.common.memory.config import (
     clear_config_cache,
     get_memory_mode,
+    is_embed_enabled,
     is_memory_enabled,
     is_proactive_memory,
 )
@@ -1945,7 +1946,13 @@ class _PersistentAgentEventLoop:
             self._loop.run_forever()
         finally:
             try:
+                from openjiuwen.core.foundation.llm.model_clients.openai_model_client import OpenAIModelClient
+
                 pending = asyncio.all_tasks(self._loop)
+                # Let concurrent model-config evictions finish on this loop.
+                close_tasks = getattr(OpenAIModelClient, "close_tasks_for_loop", None)
+                if close_tasks is not None:
+                    pending -= close_tasks(self._loop)
                 for task in pending:
                     task.cancel()
                 if pending:
@@ -1953,6 +1960,10 @@ class _PersistentAgentEventLoop:
                         asyncio.gather(*pending, return_exceptions=True)
                     )
                 self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+                # Older core versions lack loop-scoped model cleanup.
+                close_model_clients = getattr(OpenAIModelClient, "aclose_current_loop", None)
+                if close_model_clients is not None:
+                    self._loop.run_until_complete(close_model_clients())
                 self._loop.run_until_complete(self._loop.shutdown_default_executor())
             finally:
                 self._loop.close()
@@ -3246,6 +3257,7 @@ class JiuWenSwarmDeepAdapter:
         # instead of awaiting it, so one session's teardown never blocks
         # another session's request.
         self._idle_eviction_task: asyncio.Task[None] | None = None
+        self._idle_eviction_run_lock: asyncio.Lock | None = None
         self._session_adapter_config_version: int = 0
         self._session_package_reload_version: int = 0
         self._session_adapter_versions: dict[str, int] = {}
@@ -4834,14 +4846,41 @@ class JiuWenSwarmDeepAdapter:
                 )
                 self._session_adapter_reload_failures.pop(session_id, None)
 
-    async def _evict_idle_session_adapters(self) -> None:
-        if self._is_session_scoped_adapter:
-            return
+    def _idle_eviction_guard(self) -> asyncio.Lock:
+        """Serialize request-path and periodic sweeps on the same root adapter."""
+        lock = getattr(self, "_idle_eviction_run_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._idle_eviction_run_lock = lock
+        return lock
 
+    async def evict_idle_session_adapters(self, *, batch_size: int | None = None) -> int:
+        """Evict idle session adapters, optionally overriding the batch size.
+
+        Request-path sweeps keep ``SESSION_ADAPTER_EVICT_BATCH_SIZE``. The
+        process-wide periodic sweeper passes a larger batch so silent roots
+        can drain without waiting for another request.
+        """
+        if getattr(self, "_is_session_scoped_adapter", False):
+            return 0
+        async with self._idle_eviction_guard():
+            if batch_size is None:
+                return await self._evict_idle_session_adapters()
+            return await self._evict_idle_session_adapters(batch_size=batch_size)
+
+    async def _evict_idle_session_adapters(self, batch_size: int | None = None) -> int:
+        if getattr(self, "_is_session_scoped_adapter", False):
+            return 0
+
+        limit = (
+            self.SESSION_ADAPTER_EVICT_BATCH_SIZE
+            if batch_size is None
+            else max(0, int(batch_size))
+        )
         now = time.time()
         evicted = 0
         for sid in list(self._session_adapters):
-            if evicted >= self.SESSION_ADAPTER_EVICT_BATCH_SIZE:
+            if evicted >= limit:
                 break
             last_used = self._session_adapter_last_used.get(sid, 0.0)
             if now - last_used < self.SESSION_ADAPTER_IDLE_TTL_SEC:
@@ -4863,6 +4902,10 @@ class JiuWenSwarmDeepAdapter:
                 continue
             if await self.cleanup_session_adapter(sid):
                 evicted += 1
+                # Yield so a long periodic sweep cannot pin the event loop
+                # across many session teardowns.
+                await asyncio.sleep(0)
+        return evicted
 
     def _schedule_idle_session_eviction(self) -> None:
         """Queue one idle-session sweep on a shared background task.
@@ -4886,7 +4929,7 @@ class JiuWenSwarmDeepAdapter:
 
     async def _run_idle_session_eviction(self) -> None:
         try:
-            await self._evict_idle_session_adapters()
+            await self.evict_idle_session_adapters()
         except Exception:
             logger.exception(
                 "[JiuWenSwarmDeepAdapter] idle session eviction task failed",
@@ -7206,7 +7249,9 @@ class JiuWenSwarmDeepAdapter:
         register; return True so the connect handler's apply_mcp_change
         succeeds instead of raising "register rejected".
         """
-        entry = get_mcp_server_config(name)
+        entry = await asyncio.to_thread(get_mcp_server_config, name)
+        if entry is None and name.startswith("jwapp_"):
+            return False
         if entry is None:
             # 企业合并快照兜底：企业下发的 MCP 只存在于适配器合并后的
             # _config_base_cache（mcp.servers），不在本地 config.yaml /
@@ -7316,6 +7361,16 @@ class JiuWenSwarmDeepAdapter:
         if not removed_any:
             logger.debug("[JiuWenSwarmDeepAdapter] unregister_mcp_by_name: '%s' not registered", name)
         return removed_any
+
+    def has_app_mcp_endpoint(self, name: str, entry: dict[str, Any]) -> bool:
+        """Check whether the registered app still points to the selected instance."""
+        prefix = entry.get("server_id")
+        for server_id, config in self._registered_mcp_servers.items():
+            if config.server_name != name or config.server_path != entry.get("url"):
+                continue
+            if not prefix or server_id.startswith(prefix):
+                return True
+        return False
 
     async def reconcile_session_mcp(
         self,
@@ -7451,10 +7506,22 @@ class JiuWenSwarmDeepAdapter:
                 for item in raw_mcp:
                     if isinstance(item, str) and item.strip():
                         caller_mcp.add(item.strip())
+        # A selected local service can stop or be replaced without a config reload.
+        for name in selected & needed_set:
+            if not name.startswith("jwapp_"):
+                continue
+            entry = await asyncio.to_thread(get_mcp_server_config, name)
+            if entry and child.has_app_mcp_endpoint(name, entry):
+                continue
+            await child.unregister_mcp_by_name(name)
+            selected.discard(name)
+            changed = True
         # Add: in needed but not yet self-loaded.
         for name in needed_set - selected:
             try:
-                await child.register_mcp_by_name(name)
+                registered = await child.register_mcp_by_name(name)
+                if name.startswith("jwapp_") and not registered:
+                    continue
                 selected.add(name)
                 changed = True
             except Exception as exc:  # noqa: BLE001
@@ -7471,7 +7538,7 @@ class JiuWenSwarmDeepAdapter:
                 if (
                     caller_did_not_list
                     and is_enterprise_preset
-                    and get_mcp_server_config(name) is None
+                    and await asyncio.to_thread(get_mcp_server_config, name) is None
                 ):
                     skipped_equipment_preset = True
                     logger.warning(
@@ -7539,7 +7606,7 @@ class JiuWenSwarmDeepAdapter:
                 for name in failed_names:
                     if (
                         name in enterprise_names
-                        and get_mcp_server_config(name) is None
+                        and await asyncio.to_thread(get_mcp_server_config, name) is None
                     ):
                         preset_names.append(name)
             preset_names.sort()
@@ -7750,7 +7817,7 @@ class JiuWenSwarmDeepAdapter:
         # drop the user's per-session selection.
         selected_entries = []
         for name in getattr(self, "_session_selected_mcp", set()):
-            entry = get_mcp_server_config(name)
+            entry = await asyncio.to_thread(get_mcp_server_config, name)
             if entry is not None:
                 selected_entries.append(entry)
         enabled_entries = yaml_entries + state_entries + selected_entries
@@ -9780,7 +9847,7 @@ class JiuWenSwarmDeepAdapter:
         # selection is only the group's first model as a direct client.
         if requested:
             self._last_requested_model_ref = requested
-        # 登录模型：Gateway 随请求带下凭据时优先构建，不进共享缓存（避免串号）。
+        # 选中登录模型时使用请求级凭据构建，不进共享缓存。
         scoped = self._request_scoped_login_model(request, requested)
         if scoped is not None:
             return scoped
@@ -9862,6 +9929,15 @@ class JiuWenSwarmDeepAdapter:
 
         return login_auth_from_params(request.params)
 
+    def _selected_login_auth(self, request: AgentRequest, requested: str) -> LoginAuth | None:
+        """Share model source selection between preflight and model construction."""
+        if requested.startswith(("model:", "model_group:")):
+            return None
+        auth = self._scoped_login_auth(request)
+        if auth is not None and (not requested or selects_login_model(requested, has_login_auth=True)):
+            return auth
+        return None
+
     def _switches_to_login_model(
         self,
         request: AgentRequest | None,
@@ -9869,7 +9945,7 @@ class JiuWenSwarmDeepAdapter:
         previous: dict[str, Any],
     ) -> bool:
         """Use Gateway credentials only for a switch away from the saved model."""
-        if request is None or self._scoped_login_auth(request) is None:
+        if request is None or self._selected_login_auth(request, model_name) is None:
             return False
 
         from agent_gateway.common.model_selection import ModelSelection
@@ -9994,12 +10070,13 @@ class JiuWenSwarmDeepAdapter:
         if cron_deleted_model is not None:
             return cron_deleted_model
         requested = self._requested_model_name(request)
-        uses_login_model = (
-            not requested.startswith(("model:", "model_group:"))
-            and self._scoped_login_auth(request) is not None
-        )
-        self._note_session_model(request, uses_login_model=uses_login_model)
-        if uses_login_model:
+        login_auth = self._selected_login_auth(request, requested)
+        self._note_session_model(request, uses_login_model=login_auth is not None)
+        if login_auth is not None:
+            if is_placeholder_api_base(login_auth.api_base):
+                from jiuwenswarm.common.auth.chat_model_errors import FREE_MODEL_ENDPOINT_ERROR
+
+                return FREE_MODEL_ENDPOINT_ERROR, "免费模型调用地址配置有误，请改用已配置的模型。"
             return None
         if self._is_uncredentialed_login_model(request, requested):
             return "login_required", self._login_required_message(request)
@@ -10012,7 +10089,7 @@ class JiuWenSwarmDeepAdapter:
     def _request_scoped_login_model(
         self, request: AgentRequest, requested: str
     ) -> Model | None:
-        """用 Gateway 随请求带下来的凭据构建模型；没带就返回 ``None``。
+        """用请求级凭据构建选中的登录模型；自配模型交给常规解析。
 
         **为什么不走 _model_cache。** 缓存是按模型名建的、进程内共享的；而这份凭据
         是**这一次调用、这一个用户**的。写进缓存就会串号——下一个用户的请求命中同名
@@ -10022,15 +10099,16 @@ class JiuWenSwarmDeepAdapter:
         ``login_credentials``）。所以 ``_last_resolved_model`` 被中断恢复等不带模型名的
         请求复用时，用的也总是最新登记的 token。
         """
-        if requested.startswith(("model:", "model_group:")):
-            return None
+        from jiuwenswarm.common.auth.login_credentials import bare_model_name
+        from jiuwenswarm.common.auth.model_catalog import build_model_entry
 
-        from jiuwenswarm.common.auth.login_credentials import build_login_model_entry
-
-        entry = build_login_model_entry(request.params, requested)
-        if entry is None:
+        bare_name = bare_model_name(requested)
+        if not bare_name:
             return None
-        bare_name = entry["model_client_config"]["model_name"]
+        auth = self._selected_login_auth(request, requested)
+        if auth is None:
+            return None
+        entry = build_model_entry(model_name=bare_name, api_base=auth.api_base, api_key=auth.api_key)
         client = entry["model_client_config"]
         mode = deprecate_mode(getattr(self, "_session_instance_mode", "agent") or "agent")
         if is_single_agent_mode(mode):
@@ -12806,8 +12884,8 @@ class JiuWenSwarmDeepAdapter:
         api_key 取 sha256 截断，不明文比较。
         """
         embed = config.get("embed") if isinstance(config, dict) else None
-        if not isinstance(embed, dict):
-            return ""
+        if not isinstance(embed, dict) or not is_embed_enabled(embed):
+            return "disabled"
         api_key = str(embed.get("embed_api_key") or "")
         base_url = str(embed.get("embed_base_url") or "").strip()
         # 与 provider 侧归一化一致：去尾 /embeddings 再去尾斜杠
@@ -12971,6 +13049,8 @@ class JiuWenSwarmDeepAdapter:
                     )
                 return rail
             embed_config = config.get("embed") if isinstance(config, dict) else None
+            if not isinstance(embed_config, dict) or not is_embed_enabled(embed_config):
+                embed_config = {}
             has_api_key = (
                 embed_config.get("embed_api_key") if isinstance(embed_config, dict) else None
             )
@@ -24661,8 +24741,13 @@ class JiuWenSwarmDeepAdapter:
         SUBAGENT_PROJECTION.persist_activity(projection)
 
     @staticmethod
-    def _execution_error_payload(payload: Any) -> dict[str, Any]:
-        fields = payload if isinstance(payload, dict) else {}
+    def _execution_error_payload(payload: Any, *, session_id: str | None = None) -> dict[str, Any]:
+        from jiuwenswarm.common.auth.chat_model_errors import annotate_chat_model_error
+
+        fields = dict(payload) if isinstance(payload, dict) else {}
+        # Classify while the provider's model-call marker and business code
+        # are still present. The display summary deliberately removes them.
+        annotate_chat_model_error(fields, session_id)
         message = fields.get("message")
         if not isinstance(message, str) or not message.strip() or message == "execution error":
             message = (
@@ -24688,6 +24773,7 @@ class JiuWenSwarmDeepAdapter:
             "code": fields.get("code", "execution_error"),
             "message": message,
             "goal": fields.get("goal"),
+            **{key: fields[key] for key in ("upstream", "detail_key", "detail_params") if key in fields},
         }
 
     def _parse_stream_chunk_for_session(
@@ -24747,7 +24833,7 @@ class JiuWenSwarmDeepAdapter:
                     return JiuWenSwarmDeepAdapter._interaction_goal_updated_payload(payload)
 
                 if chunk_type == ERROR_EVENT_TYPE:
-                    return JiuWenSwarmDeepAdapter._execution_error_payload(payload)
+                    return JiuWenSwarmDeepAdapter._execution_error_payload(payload, session_id=_parent_session_id)
 
                 if chunk_type == "controller_output" and payload is not None:
                     if contains_permission_interaction(payload):
@@ -25120,7 +25206,9 @@ class JiuWenSwarmDeepAdapter:
                         chunk.get("payload")
                     )
                 if interaction_evt == ERROR_EVENT_TYPE:
-                    return JiuWenSwarmDeepAdapter._execution_error_payload(chunk.get("payload"))
+                    return JiuWenSwarmDeepAdapter._execution_error_payload(
+                        chunk.get("payload"), session_id=_parent_session_id,
+                    )
                 if interaction_evt == "controller_output":
                     error = task_failure_text(chunk.get("payload"))
                     if error is not None:
@@ -27503,6 +27591,9 @@ class JiuWenSwarmDeepAdapter:
                 process_kernel,
             )
             signature = cfg.model_dump(exclude={"credential_resolver", "server_id"})
+            if str(cfg.server_name).startswith("jwapp_"):
+                # Two consecutive instances may reuse the same port.
+                signature["server_id"] = cfg.server_id
             key = ResourceKey(identity, "mcp", str(cfg.server_name),
                               identity_reference((cfg.client_type, cfg.server_path)),
                               identity_reference((getattr(cfg, "auth_headers", None),

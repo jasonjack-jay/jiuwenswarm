@@ -102,8 +102,14 @@ import {
   shouldClearPermissionQuestionsForLifecycleEvent,
   swarmflowHumanQuestions,
 } from '../stores/pendingQuestionQueue';
-import { requestLogin } from '../stores/authStore';
-import { describeChatError, isFinishedTurnWorkerLifecycleError, modelErrorText } from '../features/free-models/chatError';
+import { requestLogin, useAuthStore } from '../stores/authStore';
+import {
+  describeChatError,
+  describeFreeModelQuotaError,
+  isFinishedTurnWorkerLifecycleError,
+  isFreeModelQuotaError,
+  modelErrorText,
+} from '../features/free-models/chatError';
 import { webClient, requestGoalAction, sendGoalStreamCommand } from '../services/webClient';
 import { WebHttpClient } from '../services/webHttpClient';
 import { getWebTransport } from '../utils/env';
@@ -2799,6 +2805,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
       }
       teamCancelLiveSuppressRef.current.delete(sessionId);
       useChatStore.getState().setProcessing(sessionId, true, { newTurn: true });
+      const submittedTurn = useChatStore.getState().getRuntime(sessionId)?.turnRevision;
       useChatStore.getState().setThinking(sessionId, true);
       useChatStore.getState().clearInterruptSettled(sessionId);
 
@@ -2851,8 +2858,10 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         useSessionStore.getState().clearAgentSelectionIntent(sessionId, agentSelectionIntent);
       } catch (error) {
         const webError = error as WebError;
-        useChatStore.getState().setProcessing(sessionId, false);
-        useChatStore.getState().setThinking(sessionId, false);
+        if (useChatStore.getState().getRuntime(sessionId)?.turnRevision === submittedTurn) {
+          useChatStore.getState().setProcessing(sessionId, false);
+          useChatStore.getState().setThinking(sessionId, false);
+        }
         if (agentGroupSelectionPayload.agent_group_name) {
           clearFailedAgentGroupBinding(sessionId, agentGroupSelectionPayload.agent_group_name);
         }
@@ -3555,6 +3564,37 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     useWorkspaceStore.getState().patchSession(sessionId, { is_processing: isProcessing });
     return true;
   }, [flushPendingStreamDelta, updateSession]);
+
+  const deferredCronIdle = useRef(new Map<string, number>());
+  const confirmCronIdle = useCallback(async (sessionId: string, turn: number) => {
+    // The only idle hint can arrive during restore, or restore may start during the lookup.
+    const canConfirm = () => {
+      const current = useChatStore.getState().getRuntime(sessionId);
+      if (!current?.isProcessing || current.turnRevision !== turn || current.pendingQuestions.length) return false;
+      if (current.isLoadingHistory) deferredCronIdle.current.set(sessionId, turn);
+      return !current.isLoadingHistory;
+    };
+    if (!canConfirm()) return;
+    try {
+      const { runtime } = await request<{ runtime?: Record<string, unknown> }>(
+        'session.get_metadata', { session_id: sessionId }, { timeoutMs: 10_000, skipExecutionRecovery: true },
+      );
+      if (canConfirm() && runtime?.is_processing === false &&
+          runtime.recovery_pending !== true && typeof runtime.revision === 'number') {
+        applyCommittedProcessingState(sessionId, runtime.revision, false);
+      }
+    } catch {
+      // Leave the current turn untouched until the next authoritative state.
+    }
+  }, [applyCommittedProcessingState, request]);
+
+  useEffect(() => useChatStore.subscribe((state) => {
+    for (const [sessionId, turn] of deferredCronIdle.current) {
+      if (state.runtimes[sessionId]?.isLoadingHistory) continue;
+      deferredCronIdle.current.delete(sessionId);
+      void confirmCronIdle(sessionId, turn);
+    }
+  }), [confirmCronIdle]);
 
   const showHeartbeatStart = useCallback((
     sessionId: string, automation: HeartbeatAutomationMetadata, prompt: string, restore = false,
@@ -5784,6 +5824,10 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         // finish). Goal stream terminals carry is_complete=true, so
         // completedLiveRound already covers them — no goal branch here.
         const statusRuntimeEarly = useChatStore.getState().getRuntime(sessionId);
+        if (!committedState && payload.cron_session_stream === true && payload.is_processing === false &&
+            statusRuntimeEarly?.isProcessing && isEnterprise()) {
+          void confirmCronIdle(sessionId, statusRuntimeEarly.turnRevision);
+        }
         // Goal 面板簿记仍需识别终帧（settleGoalStreamTerminal）；它不参与加载守卫。
         const isGoalStreamTerminal = payload.goal_stream_terminal === true && payload.is_processing === false;
         const replayed = isReplayedFrame(payload);
@@ -6260,14 +6304,33 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         useChatStore.getState().setSessionError(sessionId, errorMsg);
         // 本轮已失败：processing_status(false) 收尾时不得抹掉这条失败标记。
         roundFailureRef.current.add(sessionId);
+        const errorMessageId = isSessionBudgetExhausted ? sessionBudgetErrorId :
+          typeof payload.message_id === 'string' ? payload.message_id : prefixedMessageId('error-');
         useChatStore.getState().addMessage(sessionId, {
-          id: isSessionBudgetExhausted ? sessionBudgetErrorId :
-            typeof payload.message_id === 'string' ? payload.message_id : prefixedMessageId('error-'),
+          id: errorMessageId,
           role: 'system',
           content: t('network.errorPrefix', { message: errorMsg }),
           timestamp: new Date().toISOString(),
           turnError: errorMsg,
         });
+        const genericFreeModelFailure = payload.code === 'free_model_unavailable'
+          && payload.upstream === true && !payload.detail_key;
+        if (!isReplayedFrame(payload) && (genericFreeModelFailure || isFreeModelQuotaError(payload, rawErrorMsg))) {
+          void useAuthStore.getState().refreshQuota().then((quota) => {
+            if (!quota?.exhausted) return;
+            const chatStore = useChatStore.getState();
+            const message = chatStore.getRuntime(sessionId)?.messages.find((item) => item.id === errorMessageId);
+            if (message?.turnError !== errorMsg) return;
+
+            const updated = describeFreeModelQuotaError(t, quota, i18n.resolvedLanguage ?? i18n.language);
+            if (updated !== errorMsg) {
+              chatStore.updateMessage(sessionId, errorMessageId, {
+                content: t('network.errorPrefix', { message: updated }),
+                turnError: updated,
+              });
+            }
+          });
+        }
       }),
       webClient.on('chat.message_updated', ({ payload }) => {
         // before_chat_request 钩子改写 query/model_name 后的实时回推（issue #2792）。
@@ -7280,6 +7343,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     resolveEventSessionId,
     restoreForegroundProcessing,
     restoreForegroundFromSnapshot,
+    confirmCronIdle,
     showHeartbeatStart,
     backfillOptimisticBubbleTimestamp,
     shouldDropDuplicatedEvent,

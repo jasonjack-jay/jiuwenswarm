@@ -78,7 +78,7 @@ from .channel_access import (
     memory_access_allowed,
     memory_tool_allowed,
 )
-from .config import _load_config, get_embed_config
+from .config import _load_config, get_embed_config, is_embed_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -401,6 +401,8 @@ def _inject_sdk_creds_and_root(
 
     llm = _jiuwenswarm_llm_creds(full_config) or {}
     embed = get_embed_config() or {}
+    if not is_embed_enabled(embed):
+        embed = {}
     cred_defaults = {
         "llm_base_url": llm.get("base_url", ""),
         "llm_api_key": llm.get("api_key", ""),
@@ -890,6 +892,40 @@ def _instantiate_memory_provider(
     class SwarmMemoryProvider(AgentMemoryMemoryProvider):
         """Apply Swarm's default project across the JiuwenMemory provider API."""
 
+        _video_rail = None
+        _registering_video = False
+
+        def bind_video_rail(self, rail: Any) -> None:
+            """Keep a weak reference for optional video tool registration after initialization."""
+            from weakref import ref
+
+            try:
+                self._video_rail = ref(rail)
+            except TypeError:
+                logger.warning("Skipping late video registration: memory Rail does not support weak references")
+
+        def _register_remote_video_tools(self) -> None:
+            try:
+                if not self._video_tools_enabled():
+                    return
+                rail = self._video_rail()
+                agent = getattr(rail, "_agent", None)
+                register = getattr(rail, "_register_provider_tools", None)
+                if agent is None or not callable(register):
+                    logger.warning("Skipping video tools: memory Rail agent or registration hook unavailable")
+                    return
+                # Only the late registration pass should see a filtered schema list.
+                self._registering_video = True
+                try:
+                    register(agent)
+                finally:
+                    self._registering_video = False
+                sync_prompt = getattr(rail, "_sync_memory_prompt", None)
+                if callable(sync_prompt):
+                    sync_prompt()
+            except Exception as exc:
+                logger.warning("Optional video tool registration or prompt sync failed (%s)", type(exc).__name__)
+
         def _local_turn_kwargs(self, kwargs: dict[str, Any]) -> None:
             turn = local_turn.get()
             if turn is not None:
@@ -953,6 +989,8 @@ def _instantiate_memory_provider(
                 if options.get("managed_http"):
                     await self.shutdown()
                 raise
+            if self.is_initialized and not was_initialized and self._video_rail is not None:
+                self._register_remote_video_tools()
             if self.is_initialized and not was_initialized and options.get("connection") == "local":
                 from jiuwenswarm.common.config import get_config
                 from jiuwenswarm.server.runtime.managed_memory_http import managed_memory_http
@@ -1011,6 +1049,8 @@ def _instantiate_memory_provider(
                         "Omit to use the current Swarm project (or default when no project is selected). "
                         "Only specify a project coordinate to target a different stored memory group."
                     )
+            if self._registering_video:
+                return [s for s in schemas if s["name"] in {"agent_memory_video_submit", "agent_memory_video_status"}]
             return schemas
 
         def _prefetch_dedupe(self) -> _PrefetchDedupe:
@@ -1294,6 +1334,10 @@ def build_jiuwen_memory_rail(
             session_id=session_id,
             **spec.rail_options,
         )
+        if scene == "agent" and mode in {"http", "local"}:
+            bind_video_rail = getattr(provider, "bind_video_rail", None)
+            if callable(bind_video_rail):
+                bind_video_rail(rail)
     except Exception as exc:
         logger.warning("[JiuwenRailBuilder] build JiuwenMemoryRail failed: %s", exc)
         return None

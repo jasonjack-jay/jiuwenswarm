@@ -3519,6 +3519,7 @@ class ExecutionRequests:
 
             runtime = self._execution_runtime()
             await runtime.start()
+            is_app_role = params.get("execution_profile") == "app_role"
             prepared = await runtime.prepare_session_create(
                 SessionCreateInput(
                     channel_id=channel_id,
@@ -3560,6 +3561,8 @@ class ExecutionRequests:
                     role_instructions=params.get("role_instructions", ""),
                     npc_team=params.get("npc_team"),
                     role_tools=params.get("tools"),
+                    role_mcp=params.get("mcp") if is_app_role else None,
+                    role_app_instance=params.get("app_instance") if is_app_role else None,
                     npc_session=params.get("npc_session", False),
                 )
             )
@@ -3634,6 +3637,8 @@ class ExecutionRequests:
             if response_delivered:
                 return
             payload = {"error": str(error)}
+            if error.detail_key:
+                payload["detail_key"] = error.detail_key
             if error.code is not None:
                 payload["code"] = error.code
             response = AgentResponse(
@@ -3873,23 +3878,12 @@ class ExecutionRequests:
 
     @staticmethod
     def _annotate_model_error(payload: dict, session_id: Optional[str]) -> None:
-        if payload.get("code"):
-            return
         try:
-            from jiuwenswarm.common.auth.apig import classify_model_error
-            from jiuwenswarm.common.auth.login_credentials import (
-                session_uses_login_model,
-            )
+            from jiuwenswarm.common.auth.chat_model_errors import annotate_chat_model_error
 
-            code = classify_model_error(
-                str(payload.get("error") or ""),
-                login_model=session_uses_login_model(session_id),
-            )
+            annotate_chat_model_error(payload, session_id)
         except Exception:  # noqa: BLE001 — 分类失败不该影响错误本身的上报
             return
-        if code:
-            payload["code"] = code
-            payload["upstream"] = True
 
     async def _handle_lifecycle_request(self, ws, request, send_lock) -> bool:
         from jiuwenswarm.server.runtime.session import lifecycle as lc
