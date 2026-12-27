@@ -3111,9 +3111,13 @@ class AgentRuntime:
 
                     team_manager = get_team_manager(request.channel_id)
 
+                    def team_round_active(session_id: str, generation: int) -> bool:
+                        del generation
+                        return bool(team_manager.is_round_active(session_id))
+
                     def team_work_active(session_id: str, generation: int) -> bool:
                         return (
-                            team_manager.is_round_active(session_id)
+                            team_round_active(session_id, generation)
                             or team_manager.has_stream_task(
                                 session_id, generation=generation,
                             )
@@ -3167,6 +3171,7 @@ class AgentRuntime:
                         channel_id=request.channel_id or "default",
                         permission_delivery=team_permission_delivery(request),
                         team_work_active=team_work_active,
+                        team_round_active=team_round_active,
                     )
                 else:
                     def operation() -> AsyncIterator[RuntimeEvent]:
@@ -5998,6 +6003,18 @@ class AgentRuntime:
             from jiuwenswarm.server.runtime.session.end_notifications import ExtensionSessionEndParticipant
 
             self._participant_registry.register_host_run_end(ExtensionSessionEndParticipant())
+        # Reconcile interrupted swaps before any enumeration/install: heal
+        # crash-left backups (invalid target -> rollback, valid -> clear)
+        # and sweep stale staging dirs.
+        try:
+            from jiuwenswarm.server.runtime.extension_package_manager import (
+                reconcile_interrupted_package_swaps,
+            )
+
+            for kind in ("agent_groups", "agent_templates"):
+                reconcile_interrupted_package_swaps(kind)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("interrupted package swap reconcile skipped: %s", exc)
         # Shipped AgentGroups must be usable on first start; a bad package only warns.
         try:
             from jiuwenswarm.server.runtime.extension_package_manager import (

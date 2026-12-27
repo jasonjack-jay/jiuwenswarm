@@ -757,8 +757,8 @@ _BUILTIN_SKILL_UI_WHITELIST = frozenset(
         "workswarm-builtin",
     }
 )
-# 企业场景内置自动安装范围（个人版 UI 白名单不变）：
-# 对应 builtin_skills_catalog 第 1/2/3 类。
+# 企业场景内置技能范围（个人版 UI 白名单不变）：对应 builtin_skills_catalog 第 1/2/3 类。
+# 企业版不再自动安装内置技能，这份名单只用于启动清理时保留对应的 builtin 记录。
 _ENTERPRISE_CREATOR_BUILTIN_SKILLS = frozenset(
     {
         "skill-creator",
@@ -1752,6 +1752,8 @@ class SkillManager:
         self._source_registry = SourceRegistry()
         self._enterprise_source_ensure_lock = asyncio.Lock()
         self._enterprise_skill_source_fingerprint: str | None = None
+        self._applied_skill_source_signature: str | None = None
+        self._skill_source_apply_lock = asyncio.Lock()
         began = time.monotonic()
         from jiuwenswarm.agents.harness.team.bootstrap import TeamStoragePreparation
 
@@ -1795,8 +1797,11 @@ class SkillManager:
         except Exception:  # noqa: BLE001
             logger.debug("[SkillManager] builtin skill source registration skipped", exc_info=True)
         if is_enterprise():
-            # 白名单内置自动装进租户工作区；非白名单旧 builtin 账本仍清理。
-            self._sync_enterprise_builtin_skills()
+            # 企业版不自动安装内置技能：逐个拷进共享卷上的租户工作区会让新用户的
+            # 首条请求多等数秒。已装的不动，非白名单旧 builtin 账本仍清理。
+            self._remove_enterprise_builtin_skills(
+                keep_names=_ENTERPRISE_BUILTIN_AUTO_INSTALL
+            )
             self._register_unmanaged_local_skills()
         # SkillNet 异步安装：install 立即返回 install_id，后台下载；完成后调用 hook 重载 Agent
         self._skillnet_install_complete_hook: Callable[[], Awaitable[None]] | None = None
@@ -1880,8 +1885,8 @@ class SkillManager:
         await asyncio.to_thread(self._register_unmanaged_local_skills)
         language = _knowledge_skill_language()
         local = self._scan_local_skills(language=language)
-        # 企业版：白名单内置已在启动时装进租户工作区，由 local 扫描带出；
-        # 不再把未安装的包内目录技能直接挂到列表（与可执行集一致）。
+        # 企业版：工作区里已有的内置技能由 local 扫描带出；未安装的包内目录技能
+        # 不直接挂到列表（与可执行集一致）。
         builtin = [] if is_enterprise() else self._scan_builtin_skills(language=language)
         marketplace = [] if is_enterprise() else self._scan_marketplace_skills(language=language)
         return local + builtin + marketplace
@@ -3581,8 +3586,7 @@ class SkillManager:
             return {"success": False, "detail": str(exc)}
 
         # 内置安装只能安装总目录或其顶层内置技能。总目录成员必须通过
-        # workswarm-builtin 使用，不能复制成独立技能；企业版自动安装直接
-        # 调用 _install_builtin_skill_sync，不受此入口限制。
+        # workswarm-builtin 使用，不能复制成独立技能。
         ready = self._catalog_capability_ready(self._skills_dir, name)
         if ready is not None:
             return ready
@@ -12371,27 +12375,14 @@ class SkillManager:
     ) -> list[dict[str, Any]] | None:
         """Return enabled ``kind=skill`` entries from enterprise source_config.
 
-        ``None`` means the skill kind is absent and the registry stays unchanged.
-        A list (including empty) means apply that kind from the slot.
+        ``None`` means the skill kind is absent. A list (including empty) means
+        apply that kind from the slot.
         """
-        if source_config is None:
-            return None
-        kind_rows: list[dict[str, Any]] = []
-        for row in source_config:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("kind") or "").strip().lower() == "skill":
-                kind_rows.append(row)
-        if not kind_rows:
-            return None
-        entries: list[dict[str, Any]] = []
-        for row in kind_rows:
-            if not bool(row.get("enabled", True)):
-                continue
-            entry = row.get("source_entry")
-            if isinstance(entry, dict):
-                entries.append(entry)
-        return entries
+        from jiuwenswarm.server.runtime.skill.enterprise_source_sync import (
+            source_entries_from_source_config,
+        )
+
+        return source_entries_from_source_config(source_config, "skill")
 
     @staticmethod
     def _skill_sources_fingerprint(raw_sources: list[dict[str, Any]]) -> str:
@@ -12406,7 +12397,8 @@ class SkillManager:
         depend on that chat. When the bound-source fingerprint is unchanged,
         already-registered sources stay in place so a list call keeps live
         Providers. Chat and plaza callers share that fingerprint through
-        ``apply_skill_source_configs``.
+        ``apply_skill_source_configs``. A loaded snapshot with no skill-source
+        slot clears previously applied sources.
         """
         if not is_enterprise() or request is None:
             return
@@ -12419,11 +12411,14 @@ class SkillManager:
                 load_effective_enterprise_config,
             )
             from jiuwenswarm.enterprise.config.effective.schemas import (
-                SOURCE_CONFIG_SLOT,
+                DEFAULT_AGENT_LOAD_SLOTS,
+            )
+            from jiuwenswarm.server.runtime.skill.enterprise_source_sync import (
+                enterprise_skill_sources_to_apply,
             )
 
             loaded = await load_effective_enterprise_config(
-                request, frozenset({SOURCE_CONFIG_SLOT})
+                request, DEFAULT_AGENT_LOAD_SLOTS
             )
         except Exception:  # noqa: BLE001
             logger.warning(
@@ -12431,11 +12426,7 @@ class SkillManager:
                 exc_info=True,
             )
             return
-        if loaded is None:
-            return
-        entries = self._skill_source_entries_from_source_config(
-            getattr(loaded, "source_config", None)
-        )
+        entries = enterprise_skill_sources_to_apply(loaded)
         if entries is None:
             return
         fingerprint = self._skill_sources_fingerprint(entries)
@@ -12490,31 +12481,41 @@ class SkillManager:
                 "source_count": len(self._source_registry.list()),
             }
 
-        configs = [self._parse_source_config(item) for item in raw_sources]
-        candidate = SourceRegistry()
-        configured_ids = {config.source_id for config in configs}
-        # 默认源由扩展工厂自决是否提供（含企业版门控），与配置源同表绑定。
-        self._register_default_sources(candidate, skip=configured_ids)
+        signature = json.dumps(raw_sources, sort_keys=True, default=str)
+        async with self._skill_source_apply_lock:
+            if signature == self._applied_skill_source_signature:
+                return {
+                    "applied": True,
+                    "source_count": len(self._source_registry.list()),
+                    "unchanged": True,
+                }
 
-        for config in configs:
-            extension = self._get_skill_source_extension(config.provider_type)
-            if extension is None:
-                raise SourceRegistryError(
-                    "source_misconfigured",
-                    f"provider_type is not registered: {config.provider_type}",
-                )
-            try:
-                candidate.bind_extension(config, extension)
-            except ValueError as exc:
-                raise SourceRegistryError("source_misconfigured", str(exc)) from exc
+            configs = [self._parse_source_config(item) for item in raw_sources]
+            candidate = SourceRegistry()
+            configured_ids = {config.source_id for config in configs}
+            # 默认源由扩展工厂自决是否提供（企业版内置源关闭），与配置源同表绑定。
+            self._register_default_sources(candidate, skip=configured_ids)
 
-        previous = self._source_registry
-        self._source_registry = candidate
-        await previous.close()
-        self._enterprise_skill_source_fingerprint = self._skill_sources_fingerprint(
-            raw_sources
-        )
-        return {"applied": True, "source_count": len(candidate.list())}
+            for config in configs:
+                extension = self._get_skill_source_extension(config.provider_type)
+                if extension is None:
+                    raise SourceRegistryError(
+                        "source_misconfigured",
+                        f"provider_type is not registered: {config.provider_type}",
+                    )
+                try:
+                    candidate.bind_extension(config, extension)
+                except ValueError as exc:
+                    raise SourceRegistryError("source_misconfigured", str(exc)) from exc
+
+            previous = self._source_registry
+            self._source_registry = candidate
+            self._applied_skill_source_signature = signature
+            self._enterprise_skill_source_fingerprint = self._skill_sources_fingerprint(
+                raw_sources
+            )
+            await previous.close()
+            return {"applied": True, "source_count": len(candidate.list())}
 
     def register_skill_source_provider(
         self,
@@ -14138,7 +14139,7 @@ class SkillManager:
         """定位包内置技能源目录：顶层扁平布局，或 workswarm-builtin/capabilities。
 
         仓库资源已收敛为单一目录 Skill（``workswarm-builtin/references/capabilities/<name>``），
-        企业版自动安装仍按扁平名复制进租户工作区；二者都要能解析到源。
+        显式安装仍按扁平名复制进工作区；二者都要能解析到源。
         """
         builtin_dir = get_builtin_skills_dir()
         if not _exists_long(builtin_dir):
@@ -14211,47 +14212,6 @@ class SkillManager:
         self._save_state()
         self._refresh_agent_data_indexes()
         return {"success": True}
-
-    @_state_transactional
-    def _sync_enterprise_builtin_skills(self) -> None:
-        """企业版：清理非自动安装名单的旧 builtin，并装进租户工作区。
-
-        自动安装范围 = 创作者/资产脚手架 ∪ 办公文档 ∪ 知识检索记忆。
-        不覆盖已存在的 prebuilt/user/本地目录；仅补齐缺失副本。
-        """
-        if not is_enterprise():
-            return
-
-        self._remove_enterprise_builtin_skills(
-            keep_names=_ENTERPRISE_BUILTIN_AUTO_INSTALL
-        )
-
-        builtin_dir = get_builtin_skills_dir()
-        if not _is_dir_long(builtin_dir):
-            return
-
-        claimed_names = {
-            str(record.get("name") or "").strip()
-            for record in self.list_skill_installations()
-            if isinstance(record, dict) and str(record.get("name") or "").strip()
-        }
-        for name in sorted(_ENTERPRISE_BUILTIN_AUTO_INSTALL):
-            if name in claimed_names:
-                continue
-            # 源可能在扁平目录，也可能在 workswarm-builtin/capabilities。
-            if self._resolve_builtin_skill_source_dir(name) is None:
-                continue
-            dest = _safe_child_path(self._skills_dir, name, "skill")
-            if _is_dir_long(dest):
-                # 目录已被其它来源或手工拷贝占用，不覆盖。
-                continue
-            result = self._install_builtin_skill_sync(name)
-            if not result.get("success"):
-                logger.warning(
-                    "[SkillManager] 企业版白名单内置安装跳过: name=%s detail=%s",
-                    name,
-                    result.get("detail"),
-                )
 
     @_state_transactional
     def _remove_enterprise_builtin_skills(

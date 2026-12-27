@@ -662,6 +662,7 @@ from jiuwenswarm.server.runtime.agent_adapter.evolution_slash import (
     EvolutionSlashContext,
     handle_evolution_slash_command,
 )
+from jiuwenswarm.common.chat_final import FINAL_MODE_APPEND
 from jiuwenswarm.server.runtime.agent_adapter.evolution_stream_filter import (
     EvolutionSelfCheckBuffer,
     FOLLOW_UP_ROUND_BOUNDARY_EVENT,
@@ -3226,6 +3227,7 @@ class JiuWenSwarmDeepAdapter:
         )
         self._avatar_rail: Any = None
         self._memory_forbidden_rail: Any = None
+        self._clouddoc_file_guard_rail: Any = None
         self._tool_cards = None
         self._evolution_watcher_tasks: set[asyncio.Task] = set()
         self._ttse_cleanup_tasks: set[asyncio.Task] = set()
@@ -7216,8 +7218,10 @@ class JiuWenSwarmDeepAdapter:
         Propagates to every live session child so a freshly connected MCP is
         visible to all sessions of this adapter, not just the parent's main run.
 
-        Idempotent: if already registered under this name (in a given adapter),
-        that adapter skips. Returns True if at least one adapter applied it.
+        Idempotent when the live server already matches the desired entry.
+        An enterprise preset still replaces a same-name server whose URL
+        matches but whose headers or dynamic-token marker do not. Returns True
+        if at least one adapter applied it.
         Raises RuntimeError when no adapter applied it, carrying the first
         adapter's error reason (e.g. the runner's "add mcp server failed"
         message) so the connect handler can report failure to the frontend
@@ -7229,30 +7233,17 @@ class JiuWenSwarmDeepAdapter:
         register; return True so the connect handler's apply_mcp_change
         succeeds instead of raising "register rejected".
         """
-        entry = await asyncio.to_thread(get_mcp_server_config, name)
+        cached_entry = self._enterprise_cached_mcp_entry(name)
+        if cached_entry is not None:
+            entry = cached_entry
+        else:
+            entry = await asyncio.to_thread(get_mcp_server_config, name)
         if entry is None and name.startswith("jwapp_"):
             return False
         if entry is None:
-            # 企业合并快照兜底：企业下发的 MCP 只存在于适配器合并后的
-            # _config_base_cache（mcp.servers），不在本地 config.yaml /
-            # mcp/state.json——reconcile 的名字解析必须能看见它们，否则
-            # 企业 web 会话永远注册不到下发的（动态 token）网关。
-            for adapter in self._iter_mcp_target_adapters():
-                cache = getattr(adapter, "_config_base_cache", None)
-                mcp_section = cache.get("mcp") if isinstance(cache, dict) else None
-                servers = (
-                    mcp_section.get("servers", [])
-                    if isinstance(mcp_section, dict) else []
-                )
-                for item in servers:
-                    if (
-                        isinstance(item, dict)
-                        and str(item.get("name", "") or "").strip() == name
-                    ):
-                        entry = item
-                        break
-                if entry is not None:
-                    break
+            # Personal / non-enterprise fallback: some entries exist only in the
+            # merged adapter cache, not in local config.yaml or state.json.
+            entry = self._cached_mcp_entry(name)
         if not entry:
             logger.debug(
                 "[JiuWenSwarmDeepAdapter] register_mcp_by_name: " \
@@ -7265,14 +7256,35 @@ class JiuWenSwarmDeepAdapter:
         for adapter in self._iter_mcp_target_adapters():
             if adapter._instance is None:  # pylint: disable=protected-access
                 continue
-            already = any(
-                str(getattr(cfg, "server_name", "") or "").strip() == name
-                for _sid, cfg in adapter._registered_mcp_servers.items()  # pylint: disable=protected-access
-            )
-            if already:
-                applied_any = True
-                continue
+            already_sid = ""
+            already_cfg = None
+            for server_id, registered in adapter._registered_mcp_servers.items():  # pylint: disable=protected-access
+                if str(getattr(registered, "server_name", "") or "").strip() == name:
+                    already_sid = server_id
+                    already_cfg = registered
+                    break
             cfg = adapter._build_mcp_server_config(entry)  # pylint: disable=protected-access
+            if already_cfg is not None:
+                # A leftover local connector may already be live under this
+                # name. Personal edition keeps the previous skip. An enterprise
+                # preset replaces it unless the live endpoint, headers, and
+                # dynamic-token marker already match.
+                same_target = self._registered_mcp_matches_entry(
+                    adapter, already_sid, already_cfg, cfg, entry,
+                )
+                if cached_entry is None or cfg is None or same_target:
+                    applied_any = True
+                    continue
+                try:
+                    await adapter._unregister_mcp_server(already_sid)  # pylint: disable=protected-access
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[JiuWenSwarmDeepAdapter] replace shadowed MCP '%s' failed: %s",
+                        name, exc,
+                    )
+                    if not first_error:
+                        first_error = mask_sensitive(str(exc) or repr(exc))
+                    continue
             if cfg is None:
                 logger.warning(
                     "[JiuWenSwarmDeepAdapter] register_mcp_by_name: '%s' invalid entry (adapter=%s)",
@@ -7313,6 +7325,48 @@ class JiuWenSwarmDeepAdapter:
         if not applied_any:
             raise RuntimeError(first_error or f"MCP '{name}' register failed")
         return applied_any
+
+    @staticmethod
+    def _mcp_registration_signature(cfg: Any) -> dict[str, Any]:
+        """Endpoint and auth fields that decide whether a live MCP can stay."""
+        return {
+            "client_type": getattr(cfg, "client_type", None),
+            "server_path": getattr(cfg, "server_path", None),
+            "params": getattr(cfg, "params", None),
+            "auth_headers": getattr(cfg, "auth_headers", None),
+            "auth_query_params": getattr(cfg, "auth_query_params", None),
+        }
+
+    def _registered_mcp_matches_entry(
+        self,
+        adapter: "JiuWenSwarmDeepAdapter",
+        server_id: str,
+        current_cfg: Any,
+        desired_cfg: Any,
+        entry: dict[str, Any],
+    ) -> bool:
+        """Return whether ``current_cfg`` already serves ``entry``.
+
+        HTTP headers land on ``auth_headers`` (and sometimes ``params``).
+        ``dynamic_token_url`` is not part of ``McpServerConfig``; compare the
+        marker the adapter would actually register, matching reload.
+        """
+        if desired_cfg is None:
+            return False
+        current_sig = self._mcp_registration_signature(current_cfg)
+        desired_sig = self._mcp_registration_signature(desired_cfg)
+        if json.dumps(current_sig, sort_keys=True, default=str) != json.dumps(
+            desired_sig, sort_keys=True, default=str
+        ):
+            return False
+        raw_token = str(entry.get("dynamic_token_url") or "").strip()
+        desired_token = None
+        managed = adapter._managed_user_gateway(  # pylint: disable=protected-access
+            desired_cfg, raw_token,
+        )
+        if raw_token and managed:
+            desired_token = raw_token
+        return _registry_token_url(server_id) == desired_token
 
     async def unregister_mcp_by_name(self, name: str) -> bool:
         """Unregister one MCP by name (no full reload).
@@ -7808,7 +7862,9 @@ class JiuWenSwarmDeepAdapter:
         # drop the user's per-session selection.
         selected_entries = []
         for name in getattr(self, "_session_selected_mcp", set()):
-            entry = await asyncio.to_thread(get_mcp_server_config, name)
+            entry = self._enterprise_cached_mcp_entry(name)
+            if entry is None:
+                entry = await asyncio.to_thread(get_mcp_server_config, name)
             if entry is not None:
                 selected_entries.append(entry)
         enabled_entries = yaml_entries + state_entries + selected_entries
@@ -13107,6 +13163,17 @@ class JiuWenSwarmDeepAdapter:
         return CronStorageRail(is_cron_session, lambda: self._sys_operation_card)
 
     @staticmethod
+    def _build_clouddoc_file_guard_rail() -> Any | None:
+        """Build the guard that keeps generic tools off co-scribe's files and documents."""
+        try:
+            from jiuwenswarm.clouddoc.host.file_guard import CloudDocFileGuardRail
+
+            return CloudDocFileGuardRail()
+        except Exception as exc:  # noqa: BLE001 - a missing guard must not stop assembly
+            logger.warning("[JiuWenSwarmDeepAdapter] CloudDocFileGuardRail create failed: %s", exc)
+            return None
+
+    @staticmethod
     def _build_memory_forbidden_rail() -> Any | None:
         """Build the execution-time sensitive-memory write guard."""
         try:
@@ -13735,6 +13802,7 @@ class JiuWenSwarmDeepAdapter:
             _RailBuildInfo("_cron_budget_rail", self._build_cron_budget_rail),
             _RailBuildInfo("_avatar_rail", self._build_avatar_rail),
             _RailBuildInfo("_memory_forbidden_rail", self._build_memory_forbidden_rail),
+            _RailBuildInfo("_clouddoc_file_guard_rail", self._build_clouddoc_file_guard_rail),
             _RailBuildInfo("_cron_storage_rail", self._build_cron_storage_rail),
             *([] if self._leaves_out(Capability.SUBAGENTS) else [_RailBuildInfo(
                 "_subagent_rail",
@@ -14936,6 +15004,8 @@ class JiuWenSwarmDeepAdapter:
             rails_list.append(self._avatar_rail)
         if self._memory_forbidden_rail is not None:
             rails_list.append(self._memory_forbidden_rail)
+        if self._clouddoc_file_guard_rail is not None:
+            rails_list.append(self._clouddoc_file_guard_rail)
         if not self._permission_state.permission_update_in_progress and self._permission_rail is not None:
             self._bind_skill_read_roots()
             rails_list.append(self._permission_rail)
@@ -23683,16 +23753,6 @@ class JiuWenSwarmDeepAdapter:
                     boundary_phase = str(boundary_payload.get("phase") or "")
                     if boundary_source == FOLLOW_UP_SOURCE_EVOLUTION_SELF_CHECK:
                         if boundary_phase == "start":
-                            if accumulated_text:
-                                yield AgentResponseChunk(
-                                    request_id=rid,
-                                    channel_id=cid,
-                                    payload=await note_chat_payload(
-                                        {"event_type": "chat.delta", "content": accumulated_text}
-                                    ),
-                                    is_complete=False,
-                                )
-                                accumulated_text = ""
                             if accumulated_reasoning:
                                 yield AgentResponseChunk(
                                     request_id=rid,
@@ -23703,6 +23763,23 @@ class JiuWenSwarmDeepAdapter:
                                     is_complete=False,
                                 )
                                 accumulated_reasoning = ""
+                            if accumulated_text:
+                                flush_et = (
+                                    "chat.delta"
+                                    if emitted_terminal_chat_final
+                                    else "chat.final"
+                                )
+                                if flush_et == "chat.final":
+                                    self._stream_content_run_kind = None
+                                yield AgentResponseChunk(
+                                    request_id=rid,
+                                    channel_id=cid,
+                                    payload=await note_chat_payload(
+                                        {"event_type": flush_et, "content": accumulated_text}
+                                    ),
+                                    is_complete=False,
+                                )
+                                accumulated_text = ""
                             self_check_buffer.start()
                         elif boundary_phase == "end" and self_check_buffer.active:
                             resolved_self_check = self_check_buffer.finalize()
@@ -23716,6 +23793,8 @@ class JiuWenSwarmDeepAdapter:
                                             "event_type": "chat.final",
                                             "content": resolved_self_check,
                                             "evolution_followup": True,
+                                            "final_mode": FINAL_MODE_APPEND,
+                                            "segment_id": f"evo-followup-{rid}",
                                         },
                                         preserve_run_answer=True,
                                     ),
@@ -23776,7 +23855,7 @@ class JiuWenSwarmDeepAdapter:
                             for cost in ("input_cost", "output_cost", "total_cost"):
                                 usage_accumulator[cost] += usage_meta.get(cost, 0.0) or 0.0
                         continue
-                    if chunk_type == "llm_output":
+                    if chunk_type in ("llm_output", "content_chunk"):
                         raw_payload = getattr(chunk, "payload", None)
                         if parse_model_retry_notice(raw_payload) is not None:
                             continue
@@ -23787,6 +23866,9 @@ class JiuWenSwarmDeepAdapter:
                         )
                         if isinstance(content, str) and content:
                             self_check_buffer.add_delta(content)
+                        continue
+                    if chunk_type in ("tool_call", "tool_update", "tool_result"):
+                        self_check_buffer.on_tool_boundary()
                         continue
                     if chunk_type == "answer":
                         parsed = await run_stream_parser(
@@ -23807,14 +23889,6 @@ class JiuWenSwarmDeepAdapter:
                                 parsed.get("error"),
                             )
                             continue
-                        if should_skip_duplicate_ask_user(parsed):
-                            continue
-                        yield AgentResponseChunk(
-                            request_id=rid,
-                            channel_id=cid,
-                            payload=await note_chat_payload(parsed),
-                            is_complete=False,
-                        )
                         continue
                     parsed = await run_stream_parser(
                         self._parse_stream_chunk_for_session,
@@ -23822,13 +23896,16 @@ class JiuWenSwarmDeepAdapter:
                         _parent_session_id=self._parent_session_id,
                     )
                     if parsed is None:
-                        if chunk_type in ("tool_call", "tool_update", "tool_result"):
-                            self_check_buffer.on_tool_boundary()
                         continue
                     parsed_et = parsed.get("event_type")
                     if parsed_et in ("chat.tool_call", "chat.tool_update", "chat.tool_result"):
                         self_check_buffer.on_tool_boundary()
-                    if parsed_et == "chat.reasoning":
+                        continue
+                    if parsed_et == "chat.delta":
+                        self_check_buffer.add_delta(str(parsed.get("content") or ""))
+                        continue
+                    if parsed_et == "chat.final":
+                        self_check_buffer.set_final(str(parsed.get("content") or ""))
                         continue
                     if parsed_et == "chat.error":
                         logger.warning(
@@ -23838,20 +23915,8 @@ class JiuWenSwarmDeepAdapter:
                             parsed.get("error"),
                         )
                         continue
-                    if parsed_et == "chat.delta":
-                        self_check_buffer.add_delta(str(parsed.get("content") or ""))
-                        continue
-                    if parsed_et == "chat.final":
-                        self_check_buffer.set_final(str(parsed.get("content") or ""))
-                        continue
-                    if should_skip_duplicate_ask_user(parsed):
-                        continue
-                    yield AgentResponseChunk(
-                        request_id=rid,
-                        channel_id=cid,
-                        payload=await note_chat_payload(parsed),
-                        is_complete=False,
-                    )
+                    # Strict isolation: suppress all internal reasoning, tool, usage,
+                    # and transient frames inside evolution_self_check rounds.
                     continue
                 if chunk_type == "answer":
                     pending_usage = usage_projection.drain()
@@ -24219,6 +24284,8 @@ class JiuWenSwarmDeepAdapter:
                                 "event_type": "chat.final",
                                 "content": resolved_self_check,
                                 "evolution_followup": True,
+                                "final_mode": FINAL_MODE_APPEND,
+                                "segment_id": f"evo-followup-{rid}",
                             },
                             preserve_run_answer=True,
                         ),
@@ -24606,6 +24673,8 @@ class JiuWenSwarmDeepAdapter:
                 "session_id": session_id,
                 "model": self._resolve_model_name(),
             }
+            if rid:
+                payload["request_id"] = rid
             if has_turn_usage:
                 payload["usage"] = summary
             if session_usage is not None:
@@ -27763,6 +27832,53 @@ class JiuWenSwarmDeepAdapter:
             if warm_id and not registered:
                 await discard_probed_mcp(cfg.server_name, server_id=warm_id)
 
+    def _cached_mcp_entry(self, name: str) -> dict[str, Any] | None:
+        """Return ``name`` from the adapter merge cache, if present."""
+        target = str(name or "").strip()
+        if not target:
+            return None
+        for adapter in self._iter_mcp_target_adapters():
+            cache = getattr(adapter, "_config_base_cache", None)
+            mcp_section = cache.get("mcp") if isinstance(cache, dict) else None
+            servers = (
+                mcp_section.get("servers", [])
+                if isinstance(mcp_section, dict) else []
+            )
+            for item in servers:
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("name", "") or "").strip() == target
+                ):
+                    return item
+        return None
+
+    def _enterprise_cached_mcp_entry(self, name: str) -> dict[str, Any] | None:
+        """Return the routed Agent preset entry for ``name``, if the cache has it.
+
+        Enterprise template presets win over a same-name plaza/custom record in
+        ``state.json``. Personal edition never prefers this cache over local.
+        """
+        enterprise = False
+        try:
+            from jiuwenswarm.common.edition import is_enterprise
+
+            enterprise = is_enterprise()
+        except Exception:  # noqa: BLE001
+            enterprise = False
+        if not enterprise:
+            try:
+                from jiuwenswarm.enterprise.config.config_provider import (
+                    ConfigSource,
+                    resolve_config_source,
+                )
+
+                enterprise = resolve_config_source() == ConfigSource.ENTERPRISE
+            except Exception:  # noqa: BLE001
+                return None
+        if not enterprise:
+            return None
+        return self._cached_mcp_entry(name)
+
     async def load_enterprise_mcp_names(self, request: AgentRequest) -> set[str] | None:
         """Refresh this adapter's policy cache and return enabled MCP names.
 
@@ -28151,32 +28267,19 @@ class JiuWenSwarmDeepAdapter:
         unchanged and does not read extension_config.
         A list (including empty) means apply that kind from the slot.
         """
-        if source_config is None:
-            return None
-        wanted = str(kind or "").strip().lower()
-        # G.EXP.04: 多条件过滤不用跨行推导式，改为显式循环。
-        kind_rows: list[dict[str, Any]] = []
-        for row in source_config:
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("kind") or "").strip().lower() == wanted:
-                kind_rows.append(row)
-        if not kind_rows:
-            return None
-        entries: list[dict[str, Any]] = []
-        for row in kind_rows:
-            if not bool(row.get("enabled", True)):
-                continue
-            entry = row.get("source_entry")
-            if isinstance(entry, dict):
-                entries.append(entry)
-        return entries
+        from jiuwenswarm.server.runtime.skill.enterprise_source_sync import (
+            source_entries_from_source_config,
+        )
+
+        return source_entries_from_source_config(source_config, kind)
 
     async def _apply_skill_sources_from_effective(self, loaded: Any) -> None:
-        """Apply source_config(kind=skill). Absent kind leaves the registry unchanged."""
-        entries = self._source_entries_from_source_config(
-            getattr(loaded, "source_config", None), "skill"
+        """Apply source_config(kind=skill). A missing slot clears the registry."""
+        from jiuwenswarm.server.runtime.skill.enterprise_source_sync import (
+            enterprise_skill_sources_to_apply,
         )
+
+        entries = enterprise_skill_sources_to_apply(loaded)
         skill_manager = self._skill_manager
         if skill_manager is None or entries is None:
             return

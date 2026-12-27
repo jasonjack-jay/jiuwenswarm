@@ -62,7 +62,7 @@ import { OverwriteGoalConfirmModal } from '../GoalBar/OverwriteGoalConfirmModal'
 import { AgentMode, MediaItem, Permission, type ProjectInfo } from '../../types';
 import { NEW_CONVERSATION_ID } from '../../multi-session/state/newConversationLifecycle';
 import { attachmentDraftsBySession, clearAttachmentDrafts, useAttachmentDraftClearNonce } from '../../features/sessionAssets/attachmentDraftRegistry';
-import { ProjectDirectoryList, ProjectNameField } from '../../multi-session/sidebar/ProjectDirectoryList';
+import { ProjectDirectoryList, ProjectNameField, useProjectDirectories } from '../../multi-session/sidebar/ProjectDirectoryList';
 import { projectCreateErrorKey } from '../../multi-session/sidebar/projectCreateErrors';
 import {
   AGENT_MODE_OPTIONS,
@@ -81,7 +81,7 @@ import { PermissionWarningDialog } from './PermissionWarningDialog';
 import ChatModelSelector from './ChatModelSelector';
 import DesignerModelSelector from '../../features/designer/components/DesignerModelSelector';
 import { getTeamSessionLive, subscribeTeamSessionLive, teamFollowUpLiveReady } from '../../services/sessionLive';
-import { getTeamQuota } from '../../services/teamApi';
+import { getTeamQuota, TEAM_QUOTA_INT32_MAX } from '../../services/teamApi';
 import { ENTERPRISE_ATTACHMENT_MAX_BYTES } from '../../services/obsUpload';
 import { designLandingModelProblem } from '../../features/designer/designLandingDraft';
 import { FileIcon } from '../FileIcon';
@@ -963,8 +963,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
   const [workMenuOpen, setWorkMenuOpen] = useState<'project' | null>(null);
   const [workDialogOpen, setWorkDialogOpen] = useState(false);
   const [projectNameDraft, setProjectNameDraft] = useState('');
-  const [additionalDirs, setAdditionalDirs] = useState<string[]>([]);
-  const [projectDirDraft, setProjectDirDraft] = useState('');
+  const projectFolders = useProjectDirectories();
   const [projectDirError, setProjectDirError] = useState<string | null>(null);
   const [projectSearch, setProjectSearch] = useState('');
   const [menuDirection, setMenuDirection] = useState<'up' | 'down'>('up');
@@ -1389,11 +1388,14 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
           setTeamCreateBlocked(true);
           return;
         }
-        const parts = [t('teams.quota', { used: userUsed, limit: userLimit, default: quota.teams.default })];
-        if (quota.org && orgLimit > 0) {
-          parts.push(t('teams.orgQuota', { used: orgUsed, limit: orgLimit }));
-        }
-        setTeamQuotaHint(parts.join(' · '));
+        // 用户面仅展示用户配额用量；组织配额只保留拦截行为，不做常驻展示（D-20261225-1743）。
+        setTeamQuotaHint(
+          t('teams.quota', {
+            used: userUsed,
+            // INT32_MAX = 不限制：用户面显示文案而非数字（D-20261225-1743）。
+            limit: userLimit === TEAM_QUOTA_INT32_MAX ? t('teams.unlimited') : userLimit,
+          }),
+        );
         setTeamCreateBlocked(false);
       })
       .catch(() => {
@@ -3263,6 +3265,10 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     // `trimmed`, which the team onSubmit / plain-text onInterrupt channels
     // silently drop, and the post-send clear below swallows the selection.
     const submitContent = materializeComposerSkills(trimmed, selectedSkills);
+    const editor = inputRef.current;
+    const skillDraft = selectedSkills.length > 0 && editor
+      ? { text: readComposerText(editor), selectedSkills: [...selectedSkills], positions: readComposerSkillPositions(editor) }
+      : undefined;
     const hasReadyMedia = readyMediaItems.length > 0;
     // Block only when there is neither text, a ready attachment, nor a
     // selected skill to send.
@@ -3338,7 +3344,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
         pushAttachmentAlert(t('chat.sessionModeSwitch.busy'));
         return;
       }
-      useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems);
+      useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems, skillDraft);
       sentViaTaskQueue = true;
     } else if (goalArmed && trimmedBase && sid && onSetGoal && sid !== NEW_CONVERSATION_ID) {
       // command.goal carries a text objective only; silently dropping attachments
@@ -3369,13 +3375,13 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
         if (!(await submitCurrent())) return;
       } else {
         // 保持队列，新消息加入队列
-        useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems);
+        useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems, skillDraft);
         sentViaTaskQueue = true;
       }
     } else if (isInterruptible) {
       if (isAgentMode) {
         if (sid) {
-          useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems);
+          useChatStore.getState().addToTaskQueue(sid, submitContent, readyMediaItems, skillDraft);
           sentViaTaskQueue = true;
           // 目标 active 但当前没有任务在处理时，常规的自动排空触发点不会命中，主动兜底一次
           onDrainTaskQueueIfIdle?.(sid);
@@ -4453,19 +4459,20 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     }
   }, [isModeMenuOpen]);
 
-  const openProjectCreateDialog = useCallback(() => {
+  const openProjectCreateDialog = () => {
     setProjectDirError(null);
-    setAdditionalDirs([]);
+    projectFolders.reset();
     setWorkMenuOpen(null);
     setProjectNameDraft('');
-    setProjectDirDraft('');
     setWorkDialogOpen(true);
-  }, []);
+  };
 
-  const handleAddProjectDir = useCallback(async () => {
+  const handleAddProjectDir = async () => {
     const name = projectNameDraft.trim();
-    const projectDir = projectDirDraft.trim();
-    if (!name) return;
+    if (!name || projectFolders.busy) return;
+    const next = await projectFolders.resolve();
+    if (!next) return;
+    const { primary: projectDir, directories: additionalDirs } = next;
     setProjectDirError(null);
     if ([projectDir, ...additionalDirs].some((path) => path.trim() && !isLikelyAbsolutePath(path))) {
       setProjectDirError(t('multiSession.project.absolutePathError'));
@@ -4474,13 +4481,12 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
     try {
       await createProject(name, projectDir, additionalDirs.filter((path) => path.trim()));
       setProjectNameDraft('');
-      setProjectDirDraft('');
       setWorkDialogOpen(false);
     } catch (error) {
       const errorKey = projectCreateErrorKey(error);
       setProjectDirError(errorKey ? t(errorKey) : error instanceof Error ? error.message : String(error));
     }
-  }, [createProject, additionalDirs, projectNameDraft, projectDirDraft, t]);
+  };
 
   const currentMode =
     modeOptions.find((item) => item.value === mode) ??
@@ -6485,7 +6491,6 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                   data-testid="chat-panel-work-dialog-close"
                   aria-label={t('common.close')}
                   onClick={() => {
-                    setProjectDirDraft('');
                     setProjectNameDraft('');
                     setProjectDirError(null);
                     setWorkDialogOpen(false);
@@ -6499,14 +6504,13 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                 <ProjectNameField id="chat-panel-work-dialog-name-input"
                   className="chat-work-dialog__input"
                   data-testid="chat-panel-work-dialog-name-input"
+                  readOnly={projectFolders.checking}
                   value={projectNameDraft}
                   onChange={(event) => setProjectNameDraft(event.target.value)}
                   placeholder={t('multiSession.project.namePlaceholder')}
                   autoFocus
                 />
-                <ProjectDirectoryList primary={projectDirDraft} onPrimaryChange={setProjectDirDraft}
-                  primaryTestId="chat-panel-work-dialog-path-input"
-                  directories={additionalDirs} onChange={setAdditionalDirs} />
+                <ProjectDirectoryList draft={projectFolders} primaryTestId="chat-panel-work-dialog-path-input" />
                 {projectDirError ? (
                   <div className="chat-work-dialog__error" data-testid="chat-panel-work-dialog-error">
                     {projectDirError}
@@ -6517,7 +6521,6 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                     type="button"
                     data-testid="chat-panel-work-dialog-cancel"
                     onClick={() => {
-                      setProjectDirDraft('');
                       setProjectNameDraft('');
                       setProjectDirError(null);
                       setWorkDialogOpen(false);
@@ -6528,7 +6531,7 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                   <button
                     type="submit"
                     data-testid="chat-panel-work-dialog-confirm"
-                    disabled={!projectNameDraft.trim()}
+                    disabled={!projectNameDraft.trim() || projectFolders.busy}
                   >
                     {t('multiSession.project.createBlank')}
                   </button>
