@@ -112,15 +112,10 @@ from openjiuwen.harness.rails import (
     SecurityRail,
     SkillCreateRail,
     SkillEvolutionRail,
-    SkillUseRail,
     SubagentRail,
     SysOperationRail,
-    TaskPlanningRail,
     configure_skill_evolution_runtime,
     unconfigure_skill_evolution,
-)
-from openjiuwen.harness.rails.context_engineer.context_assemble_rail import (
-    ContextAssembleRail,
 )
 from openjiuwen.harness.rails.context_engineer.context_processor_rail import (
     ContextProcessorRail,
@@ -257,6 +252,11 @@ from jiuwenswarm.runtime.client_tools import client_tool_request_event
 from jiuwenswarm.runtime.session.model import PermissionCardExpiredError
 from jiuwenswarm.server.client_attachments.registry import Capability, conversation_app
 from jiuwenswarm.server.runtime.agent_adapter.deferred_capabilities import deferred
+from jiuwenswarm.server.runtime.agent_adapter.mounted_workspace import (
+    ContextAssembleRail,
+    SkillUseRail,
+    TaskPlanningRail,
+)
 from jiuwenswarm.server.runtime.agent_adapter.permission_continuation import (
     discard_pending_permission_interrupt_for_target,
     discard_permission_continuation,
@@ -3222,6 +3222,7 @@ class JiuWenSwarmDeepAdapter:
         self._skill_evolution_rail: SkillEvolutionRail | None = None
         self._evolution_interrupt_rail: EvolutionInterruptRail | None = None
         self._evolution_auto_save_deferred = False
+        self._evolution_approval_replays = 0
         self._ttse_rail: Any | None = None
         self._skill_create_rail: SkillCreateRail | None = None
         self._symphony_graph_evolution_rail: Any = None
@@ -3869,6 +3870,12 @@ class JiuWenSwarmDeepAdapter:
         """Discard an optimistic sidecar unless it came from stored state."""
         if self._restored_skill_retrieval_profile is None:
             self._discard_skill_retrieval_session_profile()
+
+    def _resolve_instance_channel_id(self, config: dict[str, Any] | None) -> str | None:
+        """Keep the inherited channel when a rebuild supplies no channel override."""
+        channel = config.get("channel_id") if isinstance(config, dict) else None
+        explicit = str(channel).strip() if channel is not None else ""
+        return explicit or getattr(self, "_channel_id", None)
 
     def _new_session_scoped_adapter(self, session_id: str) -> "JiuWenSwarmDeepAdapter":
         """Create a child adapter that owns one DeepAgent for a single session."""
@@ -12206,6 +12213,14 @@ class JiuWenSwarmDeepAdapter:
         """Indicate this adapter splits evolution_self_check rounds via in-band boundaries."""
         return True
 
+    def _evolution_language(self, requested: str) -> str:
+        """Keep the discovered tool fingerprint stable until the original answer is consumed."""
+        manager = self.evolution_manager
+        if manager is not None and manager.language != requested:
+            if getattr(self, "_evolution_approval_replays", 0) or has_pending_skill_evolution_approval(self._instance):
+                return manager.language
+        return requested
+
     async def _ensure_active_evolution_rails_registered(
         self,
         *,
@@ -12233,7 +12248,7 @@ class JiuWenSwarmDeepAdapter:
             await self._unconfigure_active_evolution_rails()
             return
 
-        resolved_language = self._resolve_runtime_language()
+        resolved_language = self._evolution_language(self._resolve_runtime_language())
         evolution_auto_save = get_evolution_auto_save_enabled(self._config_base_cache)
         disabled_skills = (
             self._skill_manager.list_execution_disabled_skills()
@@ -14125,6 +14140,7 @@ class JiuWenSwarmDeepAdapter:
             add_general_purpose_agent=False,
             tools=normalized_tool_cards,
             workspace=workspace_obj,
+            auto_create_workspace=False,
             skills=None,
             backend=None,
             sys_operation=self._sys_operation,
@@ -14650,6 +14666,23 @@ class JiuWenSwarmDeepAdapter:
     @asynccontextmanager
     async def _permission_request_admission(self, request: AgentRequest, inputs: dict[str, Any]):
         """Guard cached child references at the last supported Host execution entry."""
+        # Core clears the interruption before replay. Only a matching answer
+        # may extend protection past that point, including during a config reload.
+        query = inputs.get("query")
+        replay = isinstance(query, InteractiveInput) and has_pending_skill_evolution_approval(
+            self._instance, answer=query,
+        )
+        if replay:
+            self._evolution_approval_replays += 1
+        try:
+            async with self._reserve_permission_request(request, inputs):
+                yield
+        finally:
+            if replay:
+                self._evolution_approval_replays -= 1
+
+    @asynccontextmanager
+    async def _reserve_permission_request(self, request: AgentRequest, inputs: dict[str, Any]):
         if self._evolution_auto_save_deferred and not isinstance(inputs.get("query"), InteractiveInput):
             self._set_active_evolution_auto_save(get_evolution_auto_save_enabled(self._config_base_cache))
         params = request.params if isinstance(request.params, dict) else {}
@@ -15700,10 +15733,7 @@ class JiuWenSwarmDeepAdapter:
         # the global-default set (config.yaml ∪ state.json enabled) on init;
         # the web channel loads nothing on init (session-level via chat.send's
         # ``mcp`` field). Session children inherit this from the root.
-        self._channel_id = str(
-            (config or {}).get("channel_id") if isinstance(config, dict) else ""
-            or ""
-        ).strip() or getattr(self, "_channel_id", "")
+        self._channel_id = self._resolve_instance_channel_id(config)
         self._is_cron_execution = resolve_cron_execution_flag(
             channel_id=self._channel_id,
             is_session_scoped=self._is_session_scoped_adapter,
@@ -17835,11 +17865,10 @@ class JiuWenSwarmDeepAdapter:
         circuit_breaker_rail = getattr(self, "_circuit_breaker_rail", None)
         if circuit_breaker_rail is not None:
             circuit_breaker_rail.set_language(self._resolve_user_facing_runtime_language())
-        if (
-            self._evolution_manager is not None
-            and self._evolution_manager.language != resolved_language
-        ):
-            self._evolution_manager.update_language(resolved_language)
+        if self._evolution_manager is not None:
+            evolution_language = self._evolution_language(resolved_language)
+            if self._evolution_manager.language != evolution_language:
+                self._evolution_manager.update_language(evolution_language)
         model_anomaly_detection_rail = getattr(self, "_model_anomaly_detection_rail", None)
         if model_anomaly_detection_rail is not None:
             set_ui_language = getattr(model_anomaly_detection_rail, "set_ui_language", None)
